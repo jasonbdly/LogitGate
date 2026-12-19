@@ -239,7 +239,7 @@ def __dir__() -> list[str]:
     return sorted({*globals(), *_LAZY_INTEGRATIONS})
 
 
-__version__ = "0.16.2"
+__version__ = "0.17.0"
 
 __all__ = [
     "FEATURE_NAMES",

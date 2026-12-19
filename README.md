@@ -277,7 +277,7 @@ logitgate distill compile --telemetry .logitgate/telemetry.jsonl --model qwen2.5
   author = {Bradley, Jason},
   title = {LogitGate: Fast, Calibrated First-Token Logit Evaluation and Cascaded Routing for LLMs},
   year = {2026},
-  version = {0.16.2},
+  version = {0.17.0},
   url = {https://github.com/jasonbdly/LogitGate},
   license = {Apache-2.0}
 }
