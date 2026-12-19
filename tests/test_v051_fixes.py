@@ -116,7 +116,7 @@ async def test_score_gate_unobserved_tokens_abstains_sync_and_async(is_async: bo
     valid = [{"token": "5", "logprob": -0.05}, {"token": "1", "logprob": -4.0}]
     for fwd, rev in ((junk, valid), (valid, junk), (junk, junk)):
         backend = StubBackend(forward_top_logprobs=fwd, reverse_top_logprobs=rev)
-        gate = ScoreGate("Rate quality", min_score=1, max_score=5, threshold=3.5, backend=backend, logit_temperature=1.0)
+        gate = ScoreGate("Rate quality", min_score=1, max_score=5, pass_threshold=3.5, backend=backend, logit_temperature=1.0)
         v = await gate.aevaluate("candidate") if is_async else gate.evaluate("candidate")
         assert v.status == DecisionStatus.AMBIGUOUS
         assert v.passed is False
@@ -145,15 +145,15 @@ async def test_score_gate_fail_threshold_and_max_score_std(is_async: bool) -> No
         (mid_backend, DecisionStatus.AMBIGUOUS, False),
         (fail_backend, DecisionStatus.FAILED, False),
     ):
-        g = ScoreGate("Quality", min_score=1, max_score=5, threshold=4.0, fail_threshold=2.5, backend=b, logit_temperature=1.0)
+        g = ScoreGate("Quality", min_score=1, max_score=5, pass_threshold=4.0, fail_threshold=2.5, backend=b, logit_temperature=1.0)
         v = await g.aevaluate("x") if is_async else g.evaluate("x")
         assert v.status == expected_status
         assert v.passed is expected_pass
         assert v.score is not None
 
-    # Boundary: fail_threshold == threshold yields zero ambiguous band on observed tokens
+    # Boundary: fail_threshold == pass_threshold yields zero ambiguous band on observed tokens
     tight = ScoreGate(
-        "Quality", min_score=1, max_score=5, threshold=3.5, fail_threshold=3.5, backend=mid_backend, logit_temperature=1.0
+        "Quality", min_score=1, max_score=5, pass_threshold=3.5, fail_threshold=3.5, backend=mid_backend, logit_temperature=1.0
     )
     vt = await tight.aevaluate("x") if is_async else tight.evaluate("x")
     assert vt.status == DecisionStatus.FAILED
@@ -167,7 +167,7 @@ async def test_score_gate_fail_threshold_and_max_score_std(is_async: bool) -> No
         "Quality",
         min_score=1,
         max_score=5,
-        threshold=2.5,
+        pass_threshold=2.5,
         max_score_std=1.2,
         backend=bimodal,
         logit_temperature=1.0,
@@ -188,7 +188,7 @@ async def test_score_gate_cascade_escalation_and_snapshot_replay(tmp_path: Path,
         reverse_top_logprobs=[{"token": "Sorry", "logprob": -0.01}],
     )
     judge_b = StubBackend(diagnostic_text="- Complete defect breakdown.\n[VERDICT: FAIL]", tokens_generated=22)
-    sg_junk = ScoreGate("Rate quality", threshold=4.0, fail_threshold=2.5, backend=junk, logit_temperature=1.0)
+    sg_junk = ScoreGate("Rate quality", pass_threshold=4.0, fail_threshold=2.5, backend=junk, logit_temperature=1.0)
     cascade_junk = sg_junk >> JudgeGate(backend=judge_b, trigger="on_ambiguous_only", symmetric_debiasing=False)
     vj = await cascade_junk.aevaluate("x") if is_async else cascade_junk.evaluate("x")
     assert vj.triggered_layer == "JudgeGate"
@@ -202,7 +202,7 @@ async def test_score_gate_cascade_escalation_and_snapshot_replay(tmp_path: Path,
         reverse_top_logprobs=[{"token": "5", "logprob": 0.0}],
     )
     judge_skip = StubBackend(diagnostic_text="[VERDICT: PASS]")
-    c_fail = ScoreGate("Rate quality", threshold=4.0, fail_threshold=2.5, backend=low_b, logit_temperature=1.0) >> JudgeGate(
+    c_fail = ScoreGate("Rate quality", pass_threshold=4.0, fail_threshold=2.5, backend=low_b, logit_temperature=1.0) >> JudgeGate(
         backend=judge_skip, trigger="on_ambiguous_only"
     )
     vf = await c_fail.aevaluate("x") if is_async else c_fail.evaluate("x")
@@ -210,12 +210,12 @@ async def test_score_gate_cascade_escalation_and_snapshot_replay(tmp_path: Path,
     assert vf.triggered_layer == "ScoreGate"
     assert judge_skip.prompt_log == []
 
-    # Decisive PASS (>= threshold) fast-paths JudgeGate
+    # Decisive PASS (>= pass_threshold) fast-paths JudgeGate
     high_b = StubBackend(
         forward_top_logprobs=[{"token": "5", "logprob": 0.0}],
         reverse_top_logprobs=[{"token": "1", "logprob": 0.0}],
     )
-    c_pass = ScoreGate("Rate quality", threshold=4.0, fail_threshold=2.5, backend=high_b, logit_temperature=1.0) >> JudgeGate(
+    c_pass = ScoreGate("Rate quality", pass_threshold=4.0, fail_threshold=2.5, backend=high_b, logit_temperature=1.0) >> JudgeGate(
         backend=judge_skip, trigger="on_ambiguous_only"
     )
     vp = await c_pass.aevaluate("x") if is_async else c_pass.evaluate("x")
@@ -231,7 +231,7 @@ async def test_score_gate_cascade_escalation_and_snapshot_replay(tmp_path: Path,
     )
     sg = ScoreGate(
         "Rate quality",
-        threshold=4.0,
+        pass_threshold=4.0,
         fail_threshold=2.5,
         max_score_std=1.2,
         warm_prefix=True,
@@ -662,9 +662,9 @@ async def test_multi_rubric_and_batch_fail_fast(tmp_path: Path, is_async: bool) 
     b_af = StubBackend(logprob_responses=responses_ambig_then_fail)
     lg = LogitGate("base", backend=b_af, logit_temperature=1.0)
     batch_res = (
-        await lg.aevaluate_batch("code", rubrics, fail_fast=True)
+        await lg.aevaluate_rubrics("code", rubrics, fail_fast=True)
         if is_async
-        else lg.evaluate_batch("code", rubrics, fail_fast=True)
+        else lg.evaluate_rubrics("code", rubrics, fail_fast=True)
     )
     assert [v.status for v in batch_res] == [DecisionStatus.AMBIGUOUS, DecisionStatus.FAILED]
     assert len(b_af.prompt_log) == 4
@@ -736,9 +736,9 @@ def test_v051_configuration_validation() -> None:
     with pytest.raises(ConfigurationError, match="fail_fast"):
         MultiRubricGate(["r1"], backend=stub, fail_fast="true")  # type: ignore[arg-type]
     with pytest.raises(ConfigurationError, match="fail_fast"):
-        LogitGate("r1", backend=stub).evaluate_batch("x", ["r1"], fail_fast=1)  # type: ignore[arg-type]
+        LogitGate("r1", backend=stub).evaluate_rubrics("x", ["r1"], fail_fast=1)  # type: ignore[arg-type]
     with pytest.raises(ConfigurationError, match="fail_fast"):
-        asyncio.run(LogitGate("r1", backend=stub).aevaluate_batch("x", ["r1"], fail_fast=1))  # type: ignore[arg-type]
+        asyncio.run(LogitGate("r1", backend=stub).aevaluate_rubrics("x", ["r1"], fail_fast=1))  # type: ignore[arg-type]
 
     for bad_bool in ("yes", 1):
         with pytest.raises(ConfigurationError, match="warm_prefix"):
@@ -754,8 +754,8 @@ def test_v051_configuration_validation() -> None:
 
     for bad_fail in (0.5, 4.1, math.nan, math.inf, True):
         with pytest.raises(ConfigurationError, match="fail_threshold"):
-            ScoreGate("r", min_score=1, max_score=5, threshold=4.0, fail_threshold=bad_fail, backend=stub)
+            ScoreGate("r", min_score=1, max_score=5, pass_threshold=4.0, fail_threshold=bad_fail, backend=stub)
 
     for bad_std in (0.0, -1.0, math.nan, math.inf, False):
         with pytest.raises(ConfigurationError, match="max_score_std"):
-            ScoreGate("r", min_score=1, max_score=5, threshold=4.0, max_score_std=bad_std, backend=stub)
+            ScoreGate("r", min_score=1, max_score=5, pass_threshold=4.0, max_score_std=bad_std, backend=stub)

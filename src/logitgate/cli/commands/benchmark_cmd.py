@@ -4,7 +4,7 @@ import argparse
 import sys
 from typing import Any
 
-from logitgate.cli.commands.common import EXIT_FAILED, EXIT_OK
+from logitgate.cli.commands.common import EXIT_FAILED, EXIT_OK, cli_error
 from logitgate.cli.style import sanitize_terminal_text
 
 
@@ -27,7 +27,9 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         from logitgate.exceptions import CalibrationError
 
         target_source: Any = args.dataset if args.dataset is not None else BUILTIN_CASES
-        target_label = sanitize_terminal_text(str(args.dataset)) if args.dataset is not None else "builtin"
+        target_label = (
+            sanitize_terminal_text(str(args.dataset)) if args.dataset is not None else "builtin"
+        )
         try:
             audit_rep = audit_benchmark_dataset(target_source, label=target_label)
             leak_rep = None
@@ -38,9 +40,8 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
                     reference_label=sanitize_terminal_text(str(args.reference_dataset)),
                     eval_label=target_label,
                 )
-        except (OSError, ValueError, CalibrationError) as e:
-            sys.stderr.write(f"Error auditing dataset: {sanitize_terminal_text(str(e))}\n")
-            return EXIT_FAILED
+        except (OSError, ValueError, CalibrationError) as exc:
+            return cli_error(f"Error auditing dataset: {exc}")
 
         if args.json:
             payload: dict[str, Any] = {"audit": audit_rep.to_dict()}
@@ -59,22 +60,25 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
             return EXIT_FAILED
         return EXIT_OK
 
-    if args.judge_max_tokens is not None and args.judge_max_tokens < 1:
-        sys.stderr.write("Error: --judge-max-tokens must be >= 1\n")
-        return EXIT_FAILED
-    if args.repeat < 1 or args.warmup < 0:
-        sys.stderr.write("Error: --repeat must be >= 1 and --warmup must be >= 0\n")
-        return EXIT_FAILED
+    if args.judge_max_tokens is not None and (
+        isinstance(args.judge_max_tokens, bool) or args.judge_max_tokens < 1
+    ):
+        return cli_error("Error: --judge-max-tokens must be >= 1")
+    if (
+        isinstance(args.repeat, bool)
+        or isinstance(args.warmup, bool)
+        or args.repeat < 1
+        or args.warmup < 0
+    ):
+        return cli_error("Error: --repeat must be >= 1 and --warmup must be >= 0")
 
     try:
         cases, label = load_cases(args.dataset)
-    except (OSError, ValueError) as e:
-        sys.stderr.write(f"Error loading dataset '{args.dataset}': {sanitize_terminal_text(str(e))}\n")
-        return EXIT_FAILED
+    except (OSError, ValueError) as exc:
+        return cli_error(f"Error loading dataset '{args.dataset}': {exc}")
     if args.limit is not None:
-        if args.limit < 1:
-            sys.stderr.write("Error: --limit must be >= 1\n")
-            return EXIT_FAILED
+        if isinstance(args.limit, bool) or args.limit < 1:
+            return cli_error("Error: --limit must be >= 1")
         cases = cases[: args.limit]
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
 
@@ -105,9 +109,8 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
             dataset_label=label,
             progress=None if (args.quiet or args.json) else progress,
         )
-    except (ValueError, TypeError) as e:
-        sys.stderr.write(f"Error: {sanitize_terminal_text(str(e))}\n")
-        return EXIT_FAILED
+    except (ValueError, TypeError) as exc:
+        return cli_error(f"Error: {exc}")
 
     if args.json:
         write_json(report)

@@ -1809,18 +1809,18 @@ def test_openai_token_variants_and_prepare_tokenize_lookup() -> None:
 
     # Disabled auto_logit_bias
     b_disabled = OpenAICompatBackend(auto_logit_bias=False)
-    q, _, _, _, _ = b_disabled._prepare_tokenize_lookup(["A", "B"])
-    assert q is False
+    plan_disabled = b_disabled._prepare_tokenize_lookup(["A", "B"])
+    assert plan_disabled.should_query is False
 
     # Empty allowed_tokens
-    q2, _, _, _, _ = b._prepare_tokenize_lookup([])
-    assert q2 is False
+    plan_empty = b._prepare_tokenize_lookup([])
+    assert plan_empty.should_query is False
 
     # Cache hit
     b._logit_bias_cache[("A", "B")] = {"1": 100}
-    q3, c3, _, _, _ = b._prepare_tokenize_lookup(["A", "B"])
-    assert q3 is False
-    assert c3 == {"1": 100}
+    plan_cached = b._prepare_tokenize_lookup(["A", "B"])
+    assert plan_cached.should_query is False
+    assert plan_cached.cached_bias == {"1": 100}
 
 
 def test_openai_parse_tokenize_response_variations() -> None:

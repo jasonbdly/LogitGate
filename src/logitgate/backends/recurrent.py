@@ -8,26 +8,128 @@ state space before producing first-token logits.
 
 from __future__ import annotations
 
+import inspect
 import math
 import threading
 from collections.abc import Mapping
+from contextlib import nullcontext
 from typing import Any
 
+from logitgate._validation import require_int_ge, require_non_negative_float
 from logitgate.backends.base import (
     GenerativeBackend,
     LogitBackend,
     strip_reasoning_blocks,
 )
+from logitgate.exceptions import ConfigurationError
 from logitgate.hardware.memory_guard import PCIeSpilloverGuard
+from logitgate.hardware.memory_guard import (
+    parse_cuda_device_index as _parse_cuda_device_index,
+)
+
+_GUARANTEED_VERDICT_TOKENS: tuple[str, ...] = (
+    "A",
+    "B",
+    " A",
+    " B",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    " 1",
+    " 2",
+    " 3",
+    " 4",
+    " 5",
+)
 
 
-def _parse_cuda_device_index(device: Any) -> int:
-    dev_str = str(device)
-    if ":" in dev_str:
-        _, _, idx_str = dev_str.partition(":")
-        if idx_str.isdigit():
-            return int(idx_str)
-    return 0
+def _accepts_num_loops(fn: Any) -> bool:
+    """Returns True if ``fn`` accepts a ``num_loops`` keyword argument or ``**kwargs``."""
+    try:
+        sig = inspect.signature(fn)
+    except (ValueError, TypeError):
+        return True
+    return "num_loops" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _model_accepts_num_loops(model: Any) -> bool:
+    """Returns True if ``model.forward`` (or ``model``) accepts ``num_loops``."""
+    try:
+        fn = model.forward if hasattr(model, "forward") else model
+    except (ValueError, TypeError):
+        return True
+    return _accepts_num_loops(fn)
+
+
+def _inference_context() -> Any:
+    """Returns ``torch.inference_mode()`` when PyTorch is available, else ``nullcontext()``."""
+    try:
+        import torch
+
+        return torch.inference_mode()
+    except ImportError:
+        return nullcontext()
+
+
+def _extract_top_k_logprobs(
+    log_probs: Any,
+    tokenizer: Any,
+    top_k: int,
+    allowed_tokens: list[str] | None,
+) -> list[dict[str, Any]]:
+    """Extracts top-k or allowed-token logprobs from a 1D log-probability vector."""
+    results: list[dict[str, Any]] = []
+    if allowed_tokens:
+        from logitgate.debiasing.softmax import logsumexp
+
+        for tok_str in allowed_tokens:
+            clean_tok = tok_str.strip()
+            cand_ids: list[int] = []
+            for variant in (clean_tok, f" {clean_tok}"):
+                token_ids = tokenizer.encode(variant, add_special_tokens=False)
+                if token_ids:
+                    tid = token_ids[-1]
+                    if tid not in cand_ids:
+                        cand_ids.append(tid)
+            if cand_ids:
+                lp = logsumexp([float(log_probs[tid]) for tid in cand_ids])
+                results.append({"token": tok_str, "logprob": lp})
+        if results:
+            return results
+
+    top_k_count = max(top_k, 50)
+    try:
+        import torch
+
+        if isinstance(log_probs, torch.Tensor):
+            top_vals, top_indices = torch.topk(log_probs, min(top_k_count, log_probs.size(-1)))
+            seen_indices = set(top_indices.tolist())
+            for lp, idx in zip(top_vals.tolist(), top_indices.tolist(), strict=True):
+                token_str = tokenizer.decode([idx])
+                results.append({"token": token_str, "logprob": float(lp)})
+
+            # Always guarantee standard verdict tokens are present so extract_token_logprob never misses them
+            for g_tok in _GUARANTEED_VERDICT_TOKENS:
+                ids = tokenizer.encode(g_tok, add_special_tokens=False)
+                if ids:
+                    tid = ids[-1]
+                    if tid not in seen_indices:
+                        seen_indices.add(tid)
+                        results.append({"token": g_tok, "logprob": float(log_probs[tid])})
+            return results
+    except (ImportError, AttributeError, TypeError, ValueError):
+        pass
+
+    # Fallback list sorting when log_probs is not a torch.Tensor
+    indexed = sorted(enumerate(log_probs), key=lambda x: float(x[1]), reverse=True)
+    for idx, lp in indexed[:top_k]:
+        token_str = tokenizer.decode([idx]) if hasattr(tokenizer, "decode") else str(idx)
+        results.append({"token": token_str, "logprob": float(lp)})
+    return results
 
 
 class RecurrentPyTorchBackend(LogitBackend, GenerativeBackend):
@@ -69,8 +171,14 @@ class RecurrentPyTorchBackend(LogitBackend, GenerativeBackend):
         trust_remote_code: bool = False,
         **kwargs: Any,
     ) -> None:
-        if num_loops < 1:
-            raise ValueError(f"num_loops must be >= 1, got {num_loops}")
+        if isinstance(num_loops, bool) or not isinstance(num_loops, int) or num_loops < 1:
+            raise ConfigurationError(f"num_loops must be >= 1, got {num_loops!r}")
+        if min_loops is not None:
+            require_int_ge(min_loops, "min_loops", 1)
+        if max_loops is not None:
+            require_int_ge(max_loops, "max_loops", min_loops if min_loops is not None else 1)
+        if kl_threshold is not None:
+            kl_threshold = require_non_negative_float(kl_threshold, "kl_threshold")
 
         self.model_name = model_name
         self.num_loops = num_loops
@@ -88,6 +196,25 @@ class RecurrentPyTorchBackend(LogitBackend, GenerativeBackend):
     @property
     def model(self) -> str:
         return self.model_name
+
+    def backend_spec(self) -> str:
+        """Returns the canonical URI specifier string for this backend."""
+        model = self.model_name or ""
+        base_spec = f"recurrent://{model}" if model else "recurrent"
+        q_parts: list[str] = []
+        if self.num_loops != 2:
+            q_parts.append(f"num_loops={self.num_loops}")
+        if self.min_loops is not None:
+            q_parts.append(f"min_loops={self.min_loops}")
+        if self.max_loops is not None:
+            q_parts.append(f"max_loops={self.max_loops}")
+        if self.kl_threshold is not None:
+            q_parts.append(f"kl_threshold={self.kl_threshold}")
+        if self.device != "cuda":
+            q_parts.append(f"device={self.device}")
+        if q_parts and base_spec != "recurrent":
+            return f"{base_spec}?{'&'.join(q_parts)}"
+        return base_spec
 
     def __repr__(self) -> str:
         return f"RecurrentPyTorchBackend(model='{self.model_name}', num_loops={self.num_loops}, device='{self.device}')"
@@ -147,35 +274,18 @@ class RecurrentPyTorchBackend(LogitBackend, GenerativeBackend):
         """
         model, tokenizer = self._ensure_loaded()
 
-        # Forward pass passing num_loops if supported by model signature
-        import inspect
-
         call_kwargs: dict[str, Any] = {}
-        try:
-            fn = model.forward if hasattr(model, "forward") else model
-            sig = inspect.signature(fn)
-            if "num_loops" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            ):
-                call_kwargs["num_loops"] = self.num_loops
-        except (ValueError, TypeError):
+        if _model_accepts_num_loops(model):
             call_kwargs["num_loops"] = self.num_loops
-
-        no_grad_ctx: Any
-        try:
-            import torch
-            no_grad_ctx = torch.inference_mode()
-        except ImportError:
-            from contextlib import nullcontext
-            no_grad_ctx = nullcontext()
 
         with self._lock:
             inputs = tokenizer(prompt, return_tensors="pt")
             target_dev = getattr(model, "device", None) or (self.device if self.device not in ("auto",) else None)
             if hasattr(inputs, "to") and target_dev is not None:
                 inputs = inputs.to(target_dev)
-            with no_grad_ctx, self.spillover_guard.guard_forward_pass():
+            with _inference_context(), self.spillover_guard.guard_forward_pass():
                 outputs = model(**inputs, **call_kwargs)
+
         if hasattr(outputs, "logits"):
             logits = (
                 outputs.logits[0, -1, :]
@@ -187,73 +297,20 @@ class RecurrentPyTorchBackend(LogitBackend, GenerativeBackend):
         else:
             logits = outputs[0][-1]
 
-        # Compute log_softmax
         log_probs: Any
         try:
             import torch
 
             log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
         except (ImportError, AttributeError, TypeError, ValueError):
-            # Fallback numpy log_softmax if torch is mocked or unavailable
+            # Fallback pure-Python log_softmax if torch is mocked or unavailable
             max_l = float(max(logits))
             exp_l = [math.exp(float(x) - max_l) for x in logits]
             sum_exp = sum(exp_l)
             log_probs = [float(x) - max_l - math.log(sum_exp) for x in logits]
 
-        results: list[dict[str, Any]] = []
-
         with self._lock:
-            if allowed_tokens:
-                from logitgate.debiasing.softmax import logsumexp
-
-                for tok_str in allowed_tokens:
-                    clean_tok = tok_str.strip()
-                    cand_ids: list[int] = []
-                    for variant in (clean_tok, f" {clean_tok}"):
-                        token_ids = tokenizer.encode(variant, add_special_tokens=False)
-                        if token_ids:
-                            tid = token_ids[-1]
-                            if tid not in cand_ids:
-                                cand_ids.append(tid)
-                    if cand_ids:
-                        lp = logsumexp([float(log_probs[tid]) for tid in cand_ids])
-                        results.append({"token": tok_str, "logprob": lp})
-                if results:
-                    return results
-
-            # General top_k
-            top_k_count = max(top_k, 50)
-            try:
-                import torch
-
-                if isinstance(log_probs, torch.Tensor):
-                    top_vals, top_indices = torch.topk(log_probs, min(top_k_count, log_probs.size(-1)))
-                    seen_indices = set(top_indices.tolist())
-                    for lp, idx in zip(top_vals.tolist(), top_indices.tolist(), strict=True):
-                        token_str = tokenizer.decode([idx])
-                        results.append({"token": token_str, "logprob": float(lp)})
-
-                    # Always guarantee standard candidate tokens are present so extract_token_logprob never misses them
-                    guaranteed = ["A", "B", " A", " B", "1", "2", "3", "4", "5", " 1", " 2", " 3", " 4", " 5"]
-                    for g_tok in guaranteed:
-                        ids = tokenizer.encode(g_tok, add_special_tokens=False)
-                        if ids:
-                            tid = ids[-1]
-                            if tid not in seen_indices:
-                                seen_indices.add(tid)
-                                lp = float(log_probs[tid])
-                                results.append({"token": g_tok, "logprob": lp})
-                    return results
-            except (ImportError, AttributeError, TypeError, ValueError):
-                pass
-
-            # Fallback list sorting
-            indexed = sorted(enumerate(log_probs), key=lambda x: float(x[1]), reverse=True)
-            for idx, lp in indexed[:top_k]:
-                token_str = tokenizer.decode([idx]) if hasattr(tokenizer, "decode") else str(idx)
-                results.append({"token": token_str, "logprob": float(lp)})
-
-        return results
+            return _extract_top_k_logprobs(log_probs, tokenizer, top_k, allowed_tokens)
 
     def generate(self, prompt: str, max_tokens: int | None = None, **kwargs: Any) -> tuple[str, int]:
         """Autoregressive generation with num_loops recurrent reasoning."""
@@ -263,26 +320,8 @@ class RecurrentPyTorchBackend(LogitBackend, GenerativeBackend):
             "max_new_tokens": max_tokens or 256,
             "do_sample": False,
         }
-        import inspect
-
-        try:
-            sig = inspect.signature(model.generate)
-            if "num_loops" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            ):
-                gen_kwargs["num_loops"] = self.num_loops
-        except (ValueError, TypeError):
+        if _accepts_num_loops(model.generate):
             gen_kwargs["num_loops"] = self.num_loops
-
-        no_grad_ctx: Any
-        try:
-            import torch
-
-            no_grad_ctx = torch.inference_mode()
-        except ImportError:
-            from contextlib import nullcontext
-
-            no_grad_ctx = nullcontext()
 
         with self._lock:
             inputs = tokenizer(prompt, return_tensors="pt")
@@ -296,7 +335,7 @@ class RecurrentPyTorchBackend(LogitBackend, GenerativeBackend):
                 input_tensor = inputs["input_ids"]
             else:
                 input_tensor = inputs
-            with no_grad_ctx, self.spillover_guard.guard_forward_pass():
+            with _inference_context(), self.spillover_guard.guard_forward_pass():
                 outputs = model.generate(input_tensor, **gen_kwargs)
             input_len = input_tensor.shape[-1]
             generated_ids = outputs[0][input_len:]

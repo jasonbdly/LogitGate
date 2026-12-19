@@ -307,8 +307,6 @@ class JudgeGate(BaseGate):
         logit_temperature: Post-hoc temperature scaling parameter for CoT adjudication and
             logit probes, ``"auto"`` to calibrate via micro-probes, or ``None`` for defaults.
         save_on_fail: Override failure snapshot persistence for this gate.
-        allow_fail_override: When True (or when trigger='adjudicate'), allows JudgeGate to
-            overturn a Tier-1 FAILED verdict with PASSED.
         name: Identifier for this gate instance.
         profile: Optional `CalibrationProfile` (or path to JSON) supplying calibrated
             temperature for post-critique logit probes; explicit ``logit_temperature`` wins.
@@ -412,6 +410,76 @@ class JudgeGate(BaseGate):
         self._owns_sink = isinstance(telemetry_sink, str) or hasattr(telemetry_sink, "__fspath__")
         self._probe_gate: LogitGate | None = None
 
+    def evaluate(self, candidate: Any, rubric_override: str | None = None, **kwargs: Any) -> Verdict:
+        from logitgate.cache import lookup_cached_verdict
+
+        eff_context, eff_query, kw, lookup_kw = self._resolve_eval_context(rubric_override, kwargs)
+        self._ensure_calibrated()
+        hit = lookup_cached_verdict(
+            self, candidate, gate_cache=self.cache, call_kwargs=lookup_kw
+        )
+        if hit is not None:
+            return self._finish_verdict(
+                hit,
+                candidate=candidate,
+                rubric_override=rubric_override,
+                call_kwargs=lookup_kw,
+                cache_hit=True,
+            )
+        t0 = time.perf_counter()
+        prompt, gen_kwargs = self._prepare(
+            candidate, rubric_override, kw, context=eff_context, query=eff_query
+        )
+        text, tokens = self.backend.generate(prompt, max_tokens=self.max_tokens, **gen_kwargs)
+        parsed, telemetry = self._adjudicate_cot(
+            candidate, rubric_override, text, context=eff_context, query=eff_query
+        )
+        return self._build_verdict(
+            text,
+            tokens,
+            parsed,
+            t0,
+            candidate=candidate,
+            rubric_override=rubric_override,
+            telemetry=telemetry,
+            call_kwargs=lookup_kw,
+        )
+
+    async def aevaluate(self, candidate: Any, rubric_override: str | None = None, **kwargs: Any) -> Verdict:
+        from logitgate.cache import lookup_cached_verdict
+
+        eff_context, eff_query, kw, lookup_kw = self._resolve_eval_context(rubric_override, kwargs)
+        await self._aensure_calibrated()
+        hit = lookup_cached_verdict(
+            self, candidate, gate_cache=self.cache, call_kwargs=lookup_kw
+        )
+        if hit is not None:
+            return self._finish_verdict(
+                hit,
+                candidate=candidate,
+                rubric_override=rubric_override,
+                call_kwargs=lookup_kw,
+                cache_hit=True,
+            )
+        t0 = time.perf_counter()
+        prompt, gen_kwargs = self._prepare(
+            candidate, rubric_override, kw, context=eff_context, query=eff_query
+        )
+        text, tokens = await self.backend.agenerate(prompt, max_tokens=self.max_tokens, **gen_kwargs)
+        parsed, telemetry = await self._aadjudicate_cot(
+            candidate, rubric_override, text, context=eff_context, query=eff_query
+        )
+        return self._build_verdict(
+            text,
+            tokens,
+            parsed,
+            t0,
+            candidate=candidate,
+            rubric_override=rubric_override,
+            telemetry=telemetry,
+            call_kwargs=lookup_kw,
+        )
+
     def replay_config(self) -> dict[str, Any]:
         """Returns reconstruction config so `VerdictSnapshot.replay()` can rebuild this JudgeGate."""
         config: dict[str, Any] = {
@@ -466,9 +534,11 @@ class JudgeGate(BaseGate):
         cand_str = render_candidate(candidate)
         bounded_cand = f"<candidate_{nonce}>\n{cand_str}\n</candidate_{nonce}>"
 
-        ref_ctx_sec, user_query_sec, has_ctx, has_q = _format_rag_sections(
-            context, query, nonce
-        )
+        rag = _format_rag_sections(context, query, nonce)
+        ref_ctx_sec = rag.reference_section
+        user_query_sec = rag.query_section
+        has_ctx = rag.has_context
+        has_q = rag.has_query
 
         if has_ctx and has_q:
             data_clause = (
@@ -596,6 +666,46 @@ class JudgeGate(BaseGate):
             self.logit_temperature = temp
             self._needs_lazy_calibration = False
 
+    def _prepare_cot_prompts(
+        self,
+        candidate: Any,
+        rubric_override: str | None,
+        raw_text: str,
+        *,
+        context: str | Sequence[str] | None = None,
+        query: str | None = None,
+    ) -> tuple[str, str] | None:
+        if not (self._can_debias_cot() and raw_text and raw_text.strip()):
+            return None
+        notes = _extract_verification_notes(raw_text)
+        if len(notes) < 12:
+            return None
+        if not isinstance(self.backend, LogitBackend):
+            raise RuntimeError("Expected backend to be a LogitBackend for CoT debiasing.")
+        effective_rubric = self._effective_rubric(rubric_override)
+        cot_nonce = secrets.token_hex(8)
+        p_fwd = compile_cot_binary_prompt(
+            effective_rubric,
+            candidate,
+            notes,
+            pass_token="A",
+            fail_token="B",
+            boundary_nonce=cot_nonce,
+            context=context,
+            query=query,
+        )
+        p_rev = compile_cot_binary_prompt(
+            effective_rubric,
+            candidate,
+            notes,
+            pass_token="B",
+            fail_token="A",
+            boundary_nonce=cot_nonce,
+            context=context,
+            query=query,
+        )
+        return p_fwd, p_rev
+
     def _adjudicate_cot(
         self,
         candidate: Any,
@@ -605,44 +715,25 @@ class JudgeGate(BaseGate):
         context: str | Sequence[str] | None = None,
         query: str | None = None,
     ) -> tuple[ParsedVerdict, dict[str, float] | None]:
-        if self._can_debias_cot() and raw_text and raw_text.strip():
-            notes = _extract_verification_notes(raw_text)
-            if len(notes) >= 12:
-                if not isinstance(self.backend, LogitBackend):
-                    raise RuntimeError("Expected backend to be a LogitBackend for CoT debiasing.")
-                effective_rubric = self._effective_rubric(rubric_override)
-                cot_nonce = secrets.token_hex(8)
-                p_fwd = compile_cot_binary_prompt(
-                    effective_rubric,
-                    candidate,
-                    notes,
-                    pass_token="A",
-                    fail_token="B",
-                    boundary_nonce=cot_nonce,
-                    context=context,
-                    query=query,
-                )
-                p_rev = compile_cot_binary_prompt(
-                    effective_rubric,
-                    candidate,
-                    notes,
-                    pass_token="B",
-                    fail_token="A",
-                    boundary_nonce=cot_nonce,
-                    context=context,
-                    query=query,
-                )
-                try:
-                    self._ensure_calibrated()
-                    top_fwd = self.backend.query_top_logprobs(p_fwd, top_k=10, allowed_tokens=["A", "B"])
-                    top_rev = self.backend.query_top_logprobs(p_rev, top_k=10, allowed_tokens=["A", "B"])
-                    cot_res = self._cot_verdict_from_logprobs(top_fwd, top_rev)
-                except (ValueError, RuntimeError, OSError, httpx.HTTPError, BackendError) as exc:
-                    if isinstance(exc, BackendError):
-                        self._needs_lazy_calibration = False
-                    cot_res = None
-                if cot_res is not None:
-                    return cot_res[0], cot_res[1]
+        prompts = self._prepare_cot_prompts(
+            candidate, rubric_override, raw_text, context=context, query=query
+        )
+        if prompts is not None:
+            p_fwd, p_rev = prompts
+            backend = self.backend
+            if not isinstance(backend, LogitBackend):
+                raise RuntimeError("Expected backend to be a LogitBackend for CoT debiasing.")
+            try:
+                self._ensure_calibrated()
+                top_fwd = backend.query_top_logprobs(p_fwd, top_k=10, allowed_tokens=["A", "B"])
+                top_rev = backend.query_top_logprobs(p_rev, top_k=10, allowed_tokens=["A", "B"])
+                cot_res = self._cot_verdict_from_logprobs(top_fwd, top_rev)
+            except (ValueError, RuntimeError, OSError, httpx.HTTPError, BackendError) as exc:
+                if isinstance(exc, BackendError):
+                    self._needs_lazy_calibration = False
+                cot_res = None
+            if cot_res is not None:
+                return cot_res[0], cot_res[1]
         return self._parse_verdict(raw_text), None
 
     async def _aadjudicate_cot(
@@ -654,46 +745,27 @@ class JudgeGate(BaseGate):
         context: str | Sequence[str] | None = None,
         query: str | None = None,
     ) -> tuple[ParsedVerdict, dict[str, float] | None]:
-        if self._can_debias_cot() and raw_text and raw_text.strip():
-            notes = _extract_verification_notes(raw_text)
-            if len(notes) >= 12:
-                if not isinstance(self.backend, LogitBackend):
-                    raise RuntimeError("Expected backend to be a LogitBackend for CoT debiasing.")
-                effective_rubric = self._effective_rubric(rubric_override)
-                cot_nonce = secrets.token_hex(8)
-                p_fwd = compile_cot_binary_prompt(
-                    effective_rubric,
-                    candidate,
-                    notes,
-                    pass_token="A",
-                    fail_token="B",
-                    boundary_nonce=cot_nonce,
-                    context=context,
-                    query=query,
+        prompts = self._prepare_cot_prompts(
+            candidate, rubric_override, raw_text, context=context, query=query
+        )
+        if prompts is not None:
+            p_fwd, p_rev = prompts
+            backend = self.backend
+            if not isinstance(backend, LogitBackend):
+                raise RuntimeError("Expected backend to be a LogitBackend for CoT debiasing.")
+            try:
+                await self._aensure_calibrated()
+                top_fwd, top_rev = await asyncio.gather(
+                    backend.aquery_top_logprobs(p_fwd, top_k=10, allowed_tokens=["A", "B"]),
+                    backend.aquery_top_logprobs(p_rev, top_k=10, allowed_tokens=["A", "B"]),
                 )
-                p_rev = compile_cot_binary_prompt(
-                    effective_rubric,
-                    candidate,
-                    notes,
-                    pass_token="B",
-                    fail_token="A",
-                    boundary_nonce=cot_nonce,
-                    context=context,
-                    query=query,
-                )
-                try:
-                    await self._aensure_calibrated()
-                    top_fwd, top_rev = await asyncio.gather(
-                        self.backend.aquery_top_logprobs(p_fwd, top_k=10, allowed_tokens=["A", "B"]),
-                        self.backend.aquery_top_logprobs(p_rev, top_k=10, allowed_tokens=["A", "B"]),
-                    )
-                    cot_res = self._cot_verdict_from_logprobs(top_fwd, top_rev)
-                except (ValueError, RuntimeError, OSError, httpx.HTTPError, BackendError) as exc:
-                    if isinstance(exc, BackendError):
-                        self._needs_lazy_calibration = False
-                    cot_res = None
-                if cot_res is not None:
-                    return cot_res[0], cot_res[1]
+                cot_res = self._cot_verdict_from_logprobs(top_fwd, top_rev)
+            except (ValueError, RuntimeError, OSError, httpx.HTTPError, BackendError) as exc:
+                if isinstance(exc, BackendError):
+                    self._needs_lazy_calibration = False
+                cot_res = None
+            if cot_res is not None:
+                return cot_res[0], cot_res[1]
         return await self._aparse_verdict(raw_text), None
 
     def _probe(self) -> LogitGate | None:
@@ -734,15 +806,22 @@ class JudgeGate(BaseGate):
         status = DecisionStatus.PASSED if is_pass else DecisionStatus.FAILED
         return is_pass, status, probe_verdict.probability
 
-    def _parse_verdict(self, text: str) -> ParsedVerdict:
+    @staticmethod
+    def _parse_verdict_fast(text: str) -> tuple[ParsedVerdict | None, str]:
         cleaned = strip_reasoning_blocks(text) if text else ""
         if not cleaned or not cleaned.strip():
-            return _FAIL
+            return _FAIL, cleaned
         structured = _extract_structured_verdict(cleaned)
         if structured is not None:
-            return structured
+            return structured, cleaned
         if _REFUSAL_START_RE.match(cleaned):
-            return _FAIL
+            return _FAIL, cleaned
+        return None, cleaned
+
+    def _parse_verdict(self, text: str) -> ParsedVerdict:
+        fast, cleaned = self._parse_verdict_fast(text)
+        if fast is not None:
+            return fast
         probe = self._probe()
         if probe is not None:
             try:
@@ -756,14 +835,9 @@ class JudgeGate(BaseGate):
         return _extract_keyword_verdict(cleaned) or _FAIL
 
     async def _aparse_verdict(self, text: str) -> ParsedVerdict:
-        cleaned = strip_reasoning_blocks(text) if text else ""
-        if not cleaned or not cleaned.strip():
-            return _FAIL
-        structured = _extract_structured_verdict(cleaned)
-        if structured is not None:
-            return structured
-        if _REFUSAL_START_RE.match(cleaned):
-            return _FAIL
+        fast, cleaned = self._parse_verdict_fast(text)
+        if fast is not None:
+            return fast
         probe = self._probe()
         if probe is not None:
             try:
@@ -777,7 +851,21 @@ class JudgeGate(BaseGate):
                 return probed
         return _extract_keyword_verdict(cleaned) or _FAIL
 
-    # -- Evaluation ------------------------------------------------------------------------
+    # -- Evaluation helpers ----------------------------------------------------------------
+
+    def _resolve_eval_context(
+        self, rubric_override: str | None, kwargs: dict[str, Any]
+    ) -> tuple[str | Sequence[str] | None, str | None, dict[str, Any], dict[str, Any]]:
+        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
+        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
+        _validate_rag_context_and_query(eff_context, eff_query)
+        kw = {**kwargs, "context": eff_context, "query": eff_query}
+        lookup_kw = (
+            {**kw, "rubric_override": rubric_override}
+            if rubric_override is not None
+            else kw
+        )
+        return eff_context, eff_query, kw, lookup_kw
 
     def _prepare(
         self,
@@ -793,60 +881,25 @@ class JudgeGate(BaseGate):
             gen_kwargs["think"] = self.think
         return prompt, gen_kwargs
 
-    def _finalize_verdict(
+    def _finish_verdict(
         self,
         verdict: Verdict,
         *,
         candidate: Any,
         rubric_override: str | None,
         call_kwargs: dict[str, Any],
-        _is_cache_hit: bool = False,
+        cache_hit: bool = False,
     ) -> Verdict:
-        from logitgate.cache import store_cached_verdict
-        from logitgate.snapshot import persist_failure_snapshot
-        from logitgate.telemetry.sinks import emit_verdict_telemetry
-
-        cache_kw = (
-            {**call_kwargs, "rubric_override": rubric_override}
-            if rubric_override is not None
-            else call_kwargs
-        )
-        tel_kw = call_kwargs
-        if _is_cache_hit:
-            raw_tags = call_kwargs.get("telemetry_tags")
-            merged_tags = dict(raw_tags) if isinstance(raw_tags, dict) else {}
-            merged_tags["cache_hit"] = True
-            tel_kw = {**call_kwargs, "telemetry_tags": merged_tags}
-        else:
-            store_cached_verdict(
-                self, candidate, verdict, gate_cache=self.cache, call_kwargs=cache_kw
-            )
-
-        eff_rubric = self.rubric or rubric_override
-        emit_verdict_telemetry(
+        return self._finalize_verdict(
             verdict,
-            candidate=candidate,
-            gate_name=self.name,
-            gate_type="JudgeGate",
-            rubric=eff_rubric,
-            model=self.model,
-            backend=self.backend,
-            gate_sink=self.telemetry_sink,
-            call_kwargs=tel_kw,
+            candidate,
+            call_kwargs=call_kwargs,
+            rubric_text=self.rubric or rubric_override,
+            cache_hit=cache_hit,
+            model_override=self.model,
             teacher_model=self.model,
             teacher_passed=verdict.passed,
         )
-        persist_failure_snapshot(
-            verdict=verdict,
-            candidate=candidate,
-            save_on_fail=call_kwargs.get("save_on_fail", self.save_on_fail),
-            test_name=call_kwargs.get("test_name"),
-            snapshot_dir=call_kwargs.get("snapshot_dir"),
-            gate_type="JudgeGate",
-            gate_config=self.replay_config(),
-            rubric=eff_rubric,
-        )
-        return verdict
 
     def _build_verdict(
         self,
@@ -894,98 +947,10 @@ class JudgeGate(BaseGate):
             reason=text,
             traces=[trace],
         )
-        return self._finalize_verdict(
+        return self._finish_verdict(
             verdict,
             candidate=candidate,
             rubric_override=rubric_override,
             call_kwargs=kw,
-            _is_cache_hit=False,
-        )
-
-    def evaluate(self, candidate: Any, rubric_override: str | None = None, **kwargs: Any) -> Verdict:
-        from logitgate.cache import lookup_cached_verdict
-
-        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
-        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
-        _validate_rag_context_and_query(eff_context, eff_query)
-        kw = {**kwargs, "context": eff_context, "query": eff_query}
-
-        self._ensure_calibrated()
-        lookup_kw = (
-            {**kw, "rubric_override": rubric_override}
-            if rubric_override is not None
-            else kw
-        )
-        hit = lookup_cached_verdict(
-            self, candidate, gate_cache=self.cache, call_kwargs=lookup_kw
-        )
-        if hit is not None:
-            return self._finalize_verdict(
-                hit,
-                candidate=candidate,
-                rubric_override=rubric_override,
-                call_kwargs=kw,
-                _is_cache_hit=True,
-            )
-        t0 = time.perf_counter()
-        prompt, gen_kwargs = self._prepare(
-            candidate, rubric_override, kw, context=eff_context, query=eff_query
-        )
-        text, tokens = self.backend.generate(prompt, max_tokens=self.max_tokens, **gen_kwargs)
-        parsed, telemetry = self._adjudicate_cot(
-            candidate, rubric_override, text, context=eff_context, query=eff_query
-        )
-        return self._build_verdict(
-            text,
-            tokens,
-            parsed,
-            t0,
-            candidate=candidate,
-            rubric_override=rubric_override,
-            telemetry=telemetry,
-            call_kwargs=kw,
-        )
-
-    async def aevaluate(self, candidate: Any, rubric_override: str | None = None, **kwargs: Any) -> Verdict:
-        from logitgate.cache import lookup_cached_verdict
-
-        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
-        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
-        _validate_rag_context_and_query(eff_context, eff_query)
-        kw = {**kwargs, "context": eff_context, "query": eff_query}
-
-        await self._aensure_calibrated()
-        lookup_kw = (
-            {**kw, "rubric_override": rubric_override}
-            if rubric_override is not None
-            else kw
-        )
-        hit = lookup_cached_verdict(
-            self, candidate, gate_cache=self.cache, call_kwargs=lookup_kw
-        )
-        if hit is not None:
-            return self._finalize_verdict(
-                hit,
-                candidate=candidate,
-                rubric_override=rubric_override,
-                call_kwargs=kw,
-                _is_cache_hit=True,
-            )
-        t0 = time.perf_counter()
-        prompt, gen_kwargs = self._prepare(
-            candidate, rubric_override, kw, context=eff_context, query=eff_query
-        )
-        text, tokens = await self.backend.agenerate(prompt, max_tokens=self.max_tokens, **gen_kwargs)
-        parsed, telemetry = await self._aadjudicate_cot(
-            candidate, rubric_override, text, context=eff_context, query=eff_query
-        )
-        return self._build_verdict(
-            text,
-            tokens,
-            parsed,
-            t0,
-            candidate=candidate,
-            rubric_override=rubric_override,
-            telemetry=telemetry,
-            call_kwargs=kw,
+            cache_hit=False,
         )

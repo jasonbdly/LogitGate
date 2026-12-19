@@ -29,8 +29,6 @@ from logitgate.benchmark import (
 from logitgate.cache import (
     CacheStats,
     VerdictCache,
-    compute_verdict_cache_key,
-    gate_cache_fingerprint,
     resolve_verdict_cache,
 )
 from logitgate.calibration.adaptive import (
@@ -65,24 +63,7 @@ from logitgate.cascade import Cascade
 from logitgate.config import (
     LogitGateDefaults,
     configure,
-    get_default_auto_calibrate,
-    get_default_backend,
-    get_default_model,
-    get_default_save_failures,
-    get_default_snapshot_dir,
-    get_default_telemetry_sink,
-    get_default_verdict_cache,
     reset_config,
-)
-from logitgate.debiasing.inversion import (
-    compile_batch_binary_prompt,
-    compile_binary_prompt,
-    compile_choice_prompt,
-    compile_cot_binary_prompt,
-    compile_listwise_rank_prompt,
-    compile_pairwise_prompt,
-    compile_score_prompt,
-    render_reference_context,
 )
 from logitgate.debiasing.permutation import (
     KNOWN_BINARY_MODEL_TEMPERATURES,
@@ -97,8 +78,6 @@ from logitgate.debiasing.permutation import (
     compute_symmetric_debiased_verdict,
     fit_calibration,
     get_model_temperature,
-    has_known_or_cached_temperature,
-    marginalize_pole_logprob,
 )
 from logitgate.debiasing.softmax import (
     compute_binary_log_odds,
@@ -142,6 +121,7 @@ from logitgate.exceptions import (
     StreamAbortedError,
     StubBackendWarning,
     TelemetryWarning,
+    ToolCallNormalizationError,
     UnsupportedLogprobsError,
 )
 from logitgate.gates.ast_gate import (
@@ -150,8 +130,8 @@ from logitgate.gates.ast_gate import (
     ContractGate,
     normalize_candidate,
 )
-from logitgate.gates.base import BaseGate, EscalationPolicy
-from logitgate.gates.judge_gate import JudgeGate
+from logitgate.gates.base import BaseGate, BatchErrorPolicy, EscalationPolicy
+from logitgate.gates.judge_gate import JudgeGate, TriggerMode
 from logitgate.gates.logit_gate import (
     ChoiceGate,
     LogitGate,
@@ -159,7 +139,14 @@ from logitgate.gates.logit_gate import (
     ScoreGate,
     UnsupportedLogprobsPolicy,
 )
-from logitgate.gates.rank_gate import BestOfNGate, BestOfNResult, RankGate
+from logitgate.gates.rank_gate import (
+    BestOfNGate,
+    BestOfNResult,
+    PermutationMode,
+    RankGate,
+    RankMode,
+    RankResult,
+)
 from logitgate.gates.tool_call_gate import (
     NormalizedToolCall,
     ToolCallFailureCode,
@@ -180,6 +167,7 @@ from logitgate.streaming import (
     AsyncGuardedStream,
     GuardedStream,
     StreamCheckRecord,
+    StreamDeliveryMode,
     StreamGuard,
     StreamGuardSummary,
     aguard_stream,
@@ -250,6 +238,7 @@ def __getattr__(name: str) -> Any:
 def __dir__() -> list[str]:
     return sorted({*globals(), *_LAZY_INTEGRATIONS})
 
+
 __version__ = "0.16.2"
 
 __all__ = [
@@ -268,6 +257,7 @@ __all__ = [
     "BackendTimeoutError",
     "BackendUnavailableError",
     "BaseGate",
+    "BatchErrorPolicy",
     "BestOfNGate",
     "BestOfNResult",
     "CacheStats",
@@ -327,9 +317,12 @@ __all__ = [
     "OtelAttributeValue",
     "OtelSpanSink",
     "PCIeSpilloverGuard",
+    "PermutationMode",
     "PrefixBroadcastLogitEvaluator",
     "PrivacyMode",
     "RankGate",
+    "RankMode",
+    "RankResult",
     "RecurrentLoopTrace",
     "RecurrentPyTorchBackend",
     "RollingDriftMonitor",
@@ -338,6 +331,7 @@ __all__ = [
     "SplitLeakageReport",
     "StreamAbortedError",
     "StreamCheckRecord",
+    "StreamDeliveryMode",
     "StreamGuard",
     "StreamGuardSummary",
     "StubBackend",
@@ -350,6 +344,8 @@ __all__ = [
     "TelemetryWarning",
     "ToolCallFailureCode",
     "ToolCallGate",
+    "ToolCallNormalizationError",
+    "TriggerMode",
     "UnsupportedLogprobsError",
     "UnsupportedLogprobsPolicy",
     "VRAMWatermarkStatus",
@@ -372,14 +368,7 @@ __all__ = [
     "check",
     "check_split_leakage",
     "combine_symmetric_log_odds",
-    "compile_batch_binary_prompt",
-    "compile_binary_prompt",
-    "compile_choice_prompt",
-    "compile_cot_binary_prompt",
     "compile_distillation_bundle",
-    "compile_listwise_rank_prompt",
-    "compile_pairwise_prompt",
-    "compile_score_prompt",
     "compute_binary_log_odds",
     "compute_calibration_metrics",
     "compute_ks_two_sample",
@@ -387,7 +376,6 @@ __all__ = [
     "compute_psi",
     "compute_shannon_entropy",
     "compute_symmetric_debiased_verdict",
-    "compute_verdict_cache_key",
     "configure",
     "detect_telemetry_drift",
     "emit_deployment_manifests",
@@ -399,22 +387,12 @@ __all__ = [
     "fit_calibration",
     "fit_calibration_profile",
     "fit_meta_calibrator",
-    "gate_cache_fingerprint",
-    "get_default_auto_calibrate",
-    "get_default_backend",
-    "get_default_model",
-    "get_default_save_failures",
-    "get_default_snapshot_dir",
-    "get_default_telemetry_sink",
-    "get_default_verdict_cache",
     "get_model_temperature",
     "guard_stream",
-    "has_known_or_cached_temperature",
     "infer_backend_spec",
     "load_calibration_dataset",
     "load_distillation_records",
     "load_telemetry_records",
-    "marginalize_pole_logprob",
     "mcnemar_exact_test",
     "min_samples_per_class",
     "normalize_candidate",
@@ -422,7 +400,6 @@ __all__ = [
     "prepare_symmetric_lora_examples",
     "recalibrate_from_telemetry",
     "redact_text",
-    "render_reference_context",
     "reset_config",
     "resolve_anchor_bank",
     "resolve_calibration_profile",

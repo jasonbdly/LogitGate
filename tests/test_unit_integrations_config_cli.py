@@ -91,7 +91,7 @@ from logitgate.config import (
     get_default_auto_calibrate,
     get_default_backend,
     get_default_model,
-    get_default_save_failures,
+    get_default_save_on_fail,
     get_default_snapshot_dir,
     get_default_telemetry_sink,
     get_default_verdict_cache,
@@ -362,7 +362,7 @@ def test_pytest_plugin_save_and_raise_branches(tmp_path: Path) -> None:
     backend_fail = StubBackend(default_prob=0.05)
 
     # Failure without snapshot
-    @check("Check failure", backend=backend_fail, save_snapshot=False)
+    @check("Check failure", backend=backend_fail, save_on_fail=False)
     def test_fn_fail_no_snap() -> str:
         return "content"
 
@@ -393,7 +393,7 @@ def test_pytest_plugin_save_and_raise_branches(tmp_path: Path) -> None:
         async def aevaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
             return self.evaluate(candidate, **kwargs)
 
-    dec = check("Rubric", save_snapshot=True)
+    dec = check("Rubric", save_on_fail=True)
     fn = dec(lambda: "bad content")
     with patch(
         "logitgate.gates.logit_gate.LogitGate",
@@ -414,7 +414,7 @@ async def test_pytest_plugin_async_failure() -> None:
 
     backend_fail = StubBackend(default_prob=0.05)
 
-    @check("Async rubric", backend=backend_fail, save_snapshot=False)
+    @check("Async rubric", backend=backend_fail, save_on_fail=False)
     async def async_fn() -> str:
         return "bad"
 
@@ -467,13 +467,13 @@ def test_pytest_plugin_hooks() -> None:
 
     # 3. pytest_terminal_summary (empty paths)
     term_mock = MagicMock()
-    with patch("logitgate.config.get_default_save_failures", return_value=False):
+    with patch("logitgate.config.get_default_save_on_fail", return_value=False):
         _CHECK_SNAPSHOT_PATHS.clear()
         pytest_terminal_summary(term_mock)
         assert not term_mock.section.called
 
     # 4. pytest_terminal_summary (with paths)
-    with patch("logitgate.config.get_default_save_failures", return_value=False):
+    with patch("logitgate.config.get_default_save_on_fail", return_value=False):
         _CHECK_SNAPSHOT_PATHS.append("/tmp/snap1.json")
         pytest_terminal_summary(term_mock)
         assert term_mock.section.called
@@ -896,16 +896,16 @@ def test_config_defaults_properties_and_env(monkeypatch: pytest.MonkeyPatch) -> 
     assert LogitGateDefaults.num_ctx == 8192
     LogitGateDefaults.num_ctx = None
 
-    # save_failures
+    # save_on_fail
     monkeypatch.delenv("LOGITGATE_SAVE_FAILURES", raising=False)
-    assert LogitGateDefaults.save_failures is False
+    assert LogitGateDefaults.save_on_fail is False
     for true_val in ["1", "true", "yes"]:
         monkeypatch.setenv("LOGITGATE_SAVE_FAILURES", true_val)
-        assert LogitGateDefaults.save_failures is True
+        assert LogitGateDefaults.save_on_fail is True
     monkeypatch.delenv("LOGITGATE_SAVE_FAILURES", raising=False)
-    LogitGateDefaults.save_failures = True
-    assert LogitGateDefaults.save_failures is True
-    LogitGateDefaults.save_failures = None
+    LogitGateDefaults.save_on_fail = True
+    assert LogitGateDefaults.save_on_fail is True
+    LogitGateDefaults.save_on_fail = None
 
     # snapshot_dir
     monkeypatch.delenv("LOGITGATE_SNAPSHOT_DIR", raising=False)
@@ -937,7 +937,7 @@ def test_config_configure_and_reset(tmp_path: Path) -> None:
         logit_temperature=0.8,
         auto_calibrate=False,
         num_ctx=2048,
-        save_failures=True,
+        save_on_fail=True,
         snapshot_dir="/tmp/snaps",
         telemetry_sink=telemetry_file,
         cache=cache_file,
@@ -950,7 +950,7 @@ def test_config_configure_and_reset(tmp_path: Path) -> None:
     assert LogitGateDefaults.logit_temperature == 0.8
     assert get_default_auto_calibrate() is False
     assert LogitGateDefaults.num_ctx == 2048
-    assert get_default_save_failures() is True
+    assert get_default_save_on_fail() is True
     assert get_default_snapshot_dir() == "/tmp/snaps"
     assert get_default_telemetry_sink() is not None
     assert get_default_verdict_cache() is not None
@@ -1674,10 +1674,11 @@ def test_cli_rank_subcommand(tmp_path: Path, capsys: pytest.CaptureFixture[str])
 
 
 def test_cli_telemetry_subcommands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    # Missing subcommand
-    ret_none = main(["telemetry"])
-    assert ret_none == EXIT_FAILED
-    assert "Specify a telemetry subcommand" in capsys.readouterr().err
+    # Missing subcommand (required=True exits via SystemExit(2))
+    with pytest.raises(SystemExit) as exc_info:
+        main(["telemetry"])
+    assert exc_info.value.code == 2
+    assert "telemetry_command" in capsys.readouterr().err
 
     dummy_telem = tmp_path / "telem.jsonl"
     dummy_telem.write_text('{"status": "passed"}\n', encoding="utf-8")

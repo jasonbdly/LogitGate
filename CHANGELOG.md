@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - v0.17.0 (Pre-v1.0.0 Public Contract & Internal Craftsmanship)
+
+### Breaking Changes & Migration Guide
+
+Pre-v1.0.0 clean API standardization with no silent compatibility aliases:
+
+| Surface | Old (`<= v0.16.2`) | New (`v0.17.0`) |
+| :--- | :--- | :--- |
+| `Cascade`, `configure()`, `LogitGateDefaults` | `save_failures` | `save_on_fail` |
+| `@check` (`logitgate.integrations.pytest_plugin`) | `save_snapshot` | `save_on_fail` |
+| `@check` (`logitgate.integrations.pytest_plugin`) | `calibration_profile` | `profile` |
+| `LogitGateSystemOneModel` (`logitgate.integrations.deepeval`) | `symmetric` | `symmetric_debiasing` |
+| `ScoreGate` | `threshold` | `pass_threshold` |
+| `LogitGate` multi-rubric evaluation | `evaluate_batch(candidate, rubrics)` / `aevaluate_batch(candidate, rubrics)` | `evaluate_rubrics(candidate, rubrics)` / `aevaluate_rubrics(candidate, rubrics)` (`evaluate_batch(candidates)` / `aevaluate_batch(candidates)` now strictly honors `BaseGate.evaluate_batch` LSP) |
+| `Cascade` `name` parameter & strict kwargs | Positional `name`, silent `**kwargs` | `Cascade(*gates, name="Cascade", ...)` (`name` is keyword-only; unknown `**kwargs` and unused sidecar args alongside explicit gates raise `ConfigurationError`) |
+| `logitgate.__all__` pruned plumbing helpers (19 symbols) | `from logitgate import compile_*_prompt, render_reference_context, gate_cache_fingerprint, compute_verdict_cache_key, marginalize_pole_logprob, has_known_or_cached_temperature, get_default_*` | Import directly from defining submodules (`logitgate.debiasing.inversion`, `logitgate.debiasing.permutation`, `logitgate.cache`, `logitgate.config`; note `get_default_save_failures` -> `logitgate.config.get_default_save_on_fail`) |
+
+### Added
+- **Promoted Core Gate Features & Cross-Gate Parity:**
+  - `ChoiceGate(..., pass_choices: Sequence[str] | None = None)` for direct pass/fail routing on approved categorical choices.
+  - `MultiRubricGate(..., aggregation: Literal["all", "any", "mean"] = "all")` for configurable weakest-link, disjunctive, or mean-probability aggregation.
+  - Full `context: str | Sequence[str] | None`, `query: str | None`, `on_unsupported_logprobs`, `sidecar_backend`, and `sidecar_model` parity on `RankGate` and `BestOfNGate`, plus `RankResult` (`BestOfNResult` alias).
+  - `@check(..., profile=..., save_on_fail=..., sidecar_model=...)` and `ToolCallGate(..., sidecar_model=...)` with `ToolCallNormalizationError(LogitGateError)`.
+- **Unified Resource Lifecycle & Typed Abstention Introspection:**
+  - `LlamaCppBackend` now accepts `max_retries=2`, `retry_backoff_base=0.5`, and `retry_max_wait=10.0` and routes all HTTP requests through `_post_with_retry()` / `_apost_with_retry()`.
+  - `GuardedStream` and `AsyncGuardedStream` support `with` / `async with` context managers; `StreamGuard`, `LogitGateSystemOneModel`, and `LogitGateMetric` support `close()` / `aclose()` and `with` / `async with`.
+  - `Verdict.abstained_reason` typed `@property` exposing `traces[-1].metadata.get("abstained_reason")`.
+- **Curated Public Types in `logitgate.__all__`:** Added `BatchErrorPolicy`, `PermutationMode`, `RankMode`, `RankResult`, `StreamDeliveryMode`, `ToolCallNormalizationError`, and `TriggerMode`.
+
+### Changed
+- **Variadic `Cascade` Constructor & Ownership Safety:** `Cascade` accepts `*gates` (`Cascade(g1, g2)`, `Cascade([g1, g2])`, or `Cascade(gates=[g1, g2])`), rejects unknown `**kwargs` and unused sidecar parameters when explicit gates are passed, and never closes caller-injected gates (`_owns_gates=False`).
+- **Ergonomic `ToolCallGate` Intent Defaults & Strict Thresholds:** Passing `user_intent=` now auto-enables `check_intent=True` (unless `check_intent=False` is passed explicitly), and `ToolCallGate` enforces strict `pass_threshold > fail_threshold`.
+- **Internal Craftsmanship & Shared Primitives:** Extracted shared file I/O (`_io.py`), numeric/type validators (`_validation.py`), canonical cache-key helpers (`cache_keys.py`), temperature resolution (`calibration/temperature.py`), shared logit-gate helpers (`gates/_logit_common.py`), and zero-`deepeval` stubs (`integrations/_deepeval_stubs.py`) across `src/logitgate/`.
+
+### Fixed
+- **Strict Resource Ownership & Replay Parity:** Prevented `Cascade`, `RankGate`, `BestOfNGate`, and `LogitGateSystemOneModel` from closing caller-injected gates or backends during teardown, and ensured `ChoiceGate(pass_choices=...)`, `MultiRubricGate(aggregation=...)`, and `ToolCallGate` preserve full configuration across `VerdictSnapshot.replay()`.
+
 ## [0.16.2] - 2026-11-16
 
 ### Added

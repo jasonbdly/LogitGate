@@ -2,6 +2,63 @@ from __future__ import annotations
 
 import argparse
 
+_DEFAULT_BACKEND_HELP = "Backend specifier (defaults to LOGITGATE_BACKEND or stub://default)"
+_DEFAULT_MODEL_HELP = "Optional model name for backend"
+
+
+def _add_backend_args(
+    target: argparse._ActionsContainer,
+    *,
+    backend_help: str = _DEFAULT_BACKEND_HELP,
+    model_help: str = _DEFAULT_MODEL_HELP,
+) -> None:
+    target.add_argument("--backend", type=str, default=None, help=backend_help)
+    target.add_argument("--model", type=str, default=None, help=model_help)
+
+
+def _add_calibration_args(
+    target: argparse._ActionsContainer,
+    *,
+    include_bundle: bool = True,
+    profile_help: str = "Path to a CalibrationProfile JSON file",
+    bundle_help: str = "Path to a DistillationBundle JSON file (anchors + meta-calibrator)",
+) -> None:
+    target.add_argument("--profile", type=str, default=None, help=profile_help)
+    if include_bundle:
+        target.add_argument("--bundle", type=str, default=None, help=bundle_help)
+
+
+def _add_telemetry_cache_args(
+    target: argparse._ActionsContainer,
+    *,
+    include_telemetry: bool = True,
+    include_cache: bool = True,
+    telemetry_help: str = "Optional JSONL path to append structured verdict telemetry",
+    cache_help: str = "Optional SQLite VerdictCache path (or 'memory' for in-process LRU)",
+) -> None:
+    if include_telemetry:
+        target.add_argument("--telemetry-out", type=str, default=None, help=telemetry_help)
+    if include_cache:
+        target.add_argument("--cache", type=str, default=None, help=cache_help)
+
+
+def _add_selective_args(
+    target: argparse._ActionsContainer,
+    *,
+    confidence_help: str,
+    margin_help: str,
+) -> None:
+    target.add_argument("--min-confidence", type=float, default=None, help=confidence_help)
+    target.add_argument("--min-margin", type=float, default=None, help=margin_help)
+
+
+def _add_json_arg(
+    target: argparse._ActionsContainer,
+    *,
+    help_text: str,
+) -> None:
+    target.add_argument("--json", action="store_true", help=help_text)
+
 
 def _register_eval_parser(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
@@ -28,170 +85,144 @@ def _register_eval_parser(
         default=None,
         help="Path to file containing candidate text to evaluate",
     )
-    eval_parser.add_argument(
-        "--backend",
-        type=str,
-        default=None,
-        help="Backend specifier (defaults to LOGITGATE_BACKEND or stub://default)",
-    )
-    eval_parser.add_argument(
-        "--model",
-        type=str,
-        default=None,
-        help="Optional model name for backend",
-    )
-    eval_parser.add_argument(
-        "--threshold",
-        type=float,
-        default=None,
-        help="Pass probability threshold (defaults to LOGITGATE_PASS_THRESHOLD or 0.85)",
-    )
-    eval_parser.add_argument(
-        "--fail-threshold",
-        type=float,
-        default=None,
-        help="Fail probability threshold (defaults to LOGITGATE_FAIL_THRESHOLD or 0.20)",
-    )
-    eval_parser.add_argument(
-        "--profile",
-        type=str,
-        default=None,
-        help="Path to a CalibrationProfile JSON file",
-    )
-    eval_parser.add_argument(
-        "--bundle",
-        type=str,
-        default=None,
-        help="Path to a DistillationBundle JSON file (anchors + meta-calibrator)",
-    )
-    eval_parser.add_argument(
-        "--ast-syntax",
-        action="store_true",
-        help="Enable Layer 0 AST syntax validation before logit evaluation",
-    )
-    eval_parser.add_argument(
-        "--normalize",
-        action="store_true",
-        help="Strip <think> blocks and unwrap markdown code fences before Layer 0 validation",
-    )
-    eval_parser.add_argument(
-        "--telemetry-out",
-        type=str,
-        default=None,
-        help="Optional JSONL path to append structured verdict telemetry",
-    )
-    eval_parser.add_argument(
-        "--cache",
-        type=str,
-        default=None,
-        help="Optional SQLite VerdictCache path (or 'memory' for in-process LRU)",
-    )
-    eval_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Output verdict and traces in JSON format",
-    )
-    eval_parser.add_argument(
-        "--aggregation",
-        choices=("all", "any", "mean"),
-        default="all",
-        help="Multi-rubric verdict aggregation strategy: 'all', 'any', or 'mean' (default: all)",
-    )
-    eval_parser.add_argument(
-        "--choice",
-        action="append",
-        default=[],
-        help="Discrete choice option in KEY=TEXT format (repeatable, minimum 2 options)",
-    )
-    eval_parser.add_argument(
-        "--expected-choice",
-        type=str,
-        default=None,
-        help="Optional expected choice key required for a PASSED verdict",
-    )
-    eval_parser.add_argument(
-        "--min-confidence",
-        type=float,
-        default=None,
-        help="Optional minimum top-choice probability cutoff below which ChoiceGate abstains",
-    )
-    eval_parser.add_argument(
-        "--min-margin",
-        type=float,
-        default=None,
-        help="Optional top-2 choice probability margin cutoff below which ChoiceGate abstains",
-    )
-    eval_parser.add_argument(
-        "--score-min",
-        type=int,
-        default=None,
-        help="Minimum integer score rating for ScoreGate (0 <= min < max <= 9)",
-    )
-    eval_parser.add_argument(
-        "--score-max",
-        type=int,
-        default=None,
-        help="Maximum integer score rating for ScoreGate (0 <= min < max <= 9)",
-    )
-    eval_parser.add_argument(
-        "--score-threshold",
-        type=float,
-        default=None,
-        help="Score threshold required for a PASSED verdict in ScoreGate",
-    )
-    eval_parser.add_argument(
-        "--context",
-        action="append",
-        default=None,
-        help="Retrieved context chunk to condition the evaluation (repeatable)",
-    )
-    eval_parser.add_argument(
-        "--context-file",
-        type=str,
-        default=None,
-        help="Path to a text file containing reference context",
-    )
-    eval_parser.add_argument(
-        "--query",
-        type=str,
-        default=None,
-        help="User query or question corresponding to the candidate response",
-    )
-    eval_parser.add_argument(
+
+    backend_group = eval_parser.add_argument_group("Backend & Fallback")
+    _add_backend_args(backend_group)
+    backend_group.add_argument(
         "--on-unsupported-logprobs",
         choices=("raise", "escalate", "sidecar"),
         default="raise",
         help="Policy when backend does not support logprobs: 'raise', 'escalate', or 'sidecar' (default: raise)",
     )
-    eval_parser.add_argument(
+    backend_group.add_argument(
         "--sidecar-backend",
         type=str,
         default=None,
         help="Sidecar backend specification for logprob estimation when primary backend does not support logprobs",
     )
-    eval_parser.add_argument(
+
+    calibration_group = eval_parser.add_argument_group("Thresholds & Calibration")
+    calibration_group.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Pass probability threshold (defaults to LOGITGATE_PASS_THRESHOLD or 0.85)",
+    )
+    calibration_group.add_argument(
+        "--fail-threshold",
+        type=float,
+        default=None,
+        help="Fail probability threshold (defaults to LOGITGATE_FAIL_THRESHOLD or 0.20)",
+    )
+    _add_calibration_args(calibration_group)
+
+    runtime_group = eval_parser.add_argument_group("Layer 0 & Runtime")
+    runtime_group.add_argument(
+        "--ast-syntax",
+        action="store_true",
+        help="Enable Layer 0 AST syntax validation before logit evaluation",
+    )
+    runtime_group.add_argument(
+        "--normalize",
+        action="store_true",
+        help="Strip <think> blocks and unwrap markdown code fences before Layer 0 validation",
+    )
+    _add_telemetry_cache_args(runtime_group)
+
+    multi_group = eval_parser.add_argument_group("MultiRubricGate options")
+    multi_group.add_argument(
+        "--aggregation",
+        choices=("all", "any", "mean"),
+        default="all",
+        help="Multi-rubric verdict aggregation strategy: 'all', 'any', or 'mean' (default: all)",
+    )
+
+    choice_group = eval_parser.add_argument_group("ChoiceGate options")
+    choice_group.add_argument(
+        "--choice",
+        action="append",
+        default=[],
+        help="Discrete choice option in KEY=TEXT format (repeatable, minimum 2 options)",
+    )
+    choice_group.add_argument(
+        "--expected-choice",
+        type=str,
+        default=None,
+        help="Optional expected choice key required for a PASSED verdict",
+    )
+    _add_selective_args(
+        choice_group,
+        confidence_help="Optional minimum top-choice probability cutoff below which ChoiceGate abstains",
+        margin_help="Optional top-2 choice probability margin cutoff below which ChoiceGate abstains",
+    )
+
+    score_group = eval_parser.add_argument_group("ScoreGate options")
+    score_group.add_argument(
+        "--score-min",
+        type=int,
+        default=None,
+        help="Minimum integer score rating for ScoreGate (0 <= min < max <= 9)",
+    )
+    score_group.add_argument(
+        "--score-max",
+        type=int,
+        default=None,
+        help="Maximum integer score rating for ScoreGate (0 <= min < max <= 9)",
+    )
+    score_group.add_argument(
+        "--score-threshold",
+        type=float,
+        default=None,
+        help="Score threshold required for a PASSED verdict in ScoreGate",
+    )
+
+    tool_group = eval_parser.add_argument_group("ToolCallGate options")
+    tool_group.add_argument(
         "--tool-call",
         action="store_true",
         help="Evaluate candidate tool calls via ToolCallGate (deterministic Layer-0 contract and optional Layer-1 intent)",
     )
-    eval_parser.add_argument(
+    tool_group.add_argument(
         "--allowed-tool",
         action="append",
         default=None,
         help="Permitted tool name for ToolCallGate (repeatable)",
     )
-    eval_parser.add_argument(
+    tool_group.add_argument(
         "--allowed-root",
         action="append",
         default=None,
         help="Permitted filesystem root directory for ToolCallGate (repeatable)",
     )
-    eval_parser.add_argument(
+    tool_group.add_argument(
         "--allowed-host",
         action="append",
         default=None,
         help="Permitted network host for ToolCallGate (repeatable)",
     )
+
+    rag_group = eval_parser.add_argument_group("RAG Context")
+    rag_group.add_argument(
+        "--context",
+        action="append",
+        default=None,
+        help="Retrieved context chunk to condition the evaluation (repeatable)",
+    )
+    rag_group.add_argument(
+        "--context-file",
+        type=str,
+        default=None,
+        help="Path to a text file containing reference context",
+    )
+    rag_group.add_argument(
+        "--query",
+        type=str,
+        default=None,
+        help="User query or question corresponding to the candidate response",
+    )
+
+    output_group = eval_parser.add_argument_group("Output")
+    _add_json_arg(output_group, help_text="Output verdict and traces in JSON format")
     return eval_parser
 
 
@@ -202,18 +233,7 @@ def _register_calibrate_parser(
         "calibrate",
         help="Run micro-calibration dataset to fit optimal temperature or conformal cascade thresholds",
     )
-    cal_parser.add_argument(
-        "--backend",
-        type=str,
-        default=None,
-        help="Backend specifier (defaults to LOGITGATE_BACKEND or stub://default)",
-    )
-    cal_parser.add_argument(
-        "--model",
-        type=str,
-        default=None,
-        help="Optional model name for backend",
-    )
+    _add_backend_args(cal_parser)
     cal_parser.add_argument(
         "--cache-path",
         type=str,
@@ -239,11 +259,7 @@ def _register_calibrate_parser(
         default=None,
         help="Optional path to save a portable CalibrationProfile JSON file",
     )
-    cal_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Output calibration results in JSON format",
-    )
+    _add_json_arg(cal_parser, help_text="Output calibration results in JSON format")
     return cal_parser
 
 
@@ -260,17 +276,9 @@ def _register_explain_parser(
         default=".logitgate/failures",
         help="Path to snapshot JSON file or directory containing latest.json (default: .logitgate/failures)",
     )
-    explain_parser.add_argument(
-        "--backend",
-        type=str,
-        default=None,
-        help="Generative backend specifier (e.g. stub://..., ollama://...)",
-    )
-    explain_parser.add_argument(
-        "--model",
-        type=str,
-        default=None,
-        help="Optional model name for backend",
+    _add_backend_args(
+        explain_parser,
+        backend_help="Generative backend specifier (e.g. stub://..., ollama://...)",
     )
     explain_parser.add_argument(
         "--max-tokens",
@@ -294,11 +302,7 @@ def _register_explain_parser(
         default="auto",
         help="Colorize output (default: auto; honors NO_COLOR / FORCE_COLOR)",
     )
-    explain_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Output enriched verdict and traces in JSON format",
-    )
+    _add_json_arg(explain_parser, help_text="Output enriched verdict and traces in JSON format")
     return explain_parser
 
 
@@ -314,10 +318,11 @@ def _register_benchmark_parser(
             "LLM calls, and accuracy. Use --json to archive results with full environment metadata."
         ),
     )
-    bench_parser.add_argument(
-        "--backend", type=str, default=None, help="Backend specifier, e.g. ollama://localhost:11434"
+    _add_backend_args(
+        bench_parser,
+        backend_help="Backend specifier, e.g. ollama://localhost:11434",
+        model_help="Model name for the backend",
     )
-    bench_parser.add_argument("--model", type=str, default=None, help="Model name for the backend")
     bench_parser.add_argument(
         "--judge-backend",
         type=str,
@@ -366,23 +371,15 @@ def _register_benchmark_parser(
         default="on_ambiguous_only",
         help="JudgeGate escalation policy inside the cascade (default: on_ambiguous_only)",
     )
-    bench_parser.add_argument(
-        "--profile",
-        type=str,
-        default=None,
-        help="Path to a CalibrationProfile JSON file for LogitGate / cascade modes",
+    _add_calibration_args(
+        bench_parser,
+        profile_help="Path to a CalibrationProfile JSON file for LogitGate / cascade modes",
+        bundle_help="Path to a DistillationBundle JSON file for LogitGate / cascade modes",
     )
-    bench_parser.add_argument(
-        "--bundle",
-        type=str,
-        default=None,
-        help="Path to a DistillationBundle JSON file for LogitGate / cascade modes",
-    )
-    bench_parser.add_argument(
-        "--cache",
-        type=str,
-        default=None,
-        help="Optional SQLite VerdictCache path (or 'memory' for in-process LRU across repeats)",
+    _add_telemetry_cache_args(
+        bench_parser,
+        include_telemetry=False,
+        cache_help="Optional SQLite VerdictCache path (or 'memory' for in-process LRU across repeats)",
     )
     bench_parser.add_argument(
         "--audit-only",
@@ -400,7 +397,7 @@ def _register_benchmark_parser(
         action="store_true",
         help="With --audit-only, exit with code 1 if any dataset confounder warnings or cross-split leakage are detected",
     )
-    bench_parser.add_argument("--json", action="store_true", help="Emit machine-readable results")
+    _add_json_arg(bench_parser, help_text="Emit machine-readable results")
     bench_parser.add_argument("--quiet", action="store_true", help="Suppress per-case progress on stderr")
     return bench_parser
 
@@ -447,17 +444,10 @@ def _register_rank_parser(
         default="auto",
         help="Ranking strategy (default: auto)",
     )
-    rank_parser.add_argument(
-        "--min-confidence",
-        type=float,
-        default=None,
-        help="Optional selective top-1 probability cutoff below which RankGate abstains",
-    )
-    rank_parser.add_argument(
-        "--min-margin",
-        type=float,
-        default=None,
-        help="Optional top-2 probability margin cutoff below which RankGate abstains",
+    _add_selective_args(
+        rank_parser,
+        confidence_help="Optional selective top-1 probability cutoff below which RankGate abstains",
+        margin_help="Optional top-2 probability margin cutoff below which RankGate abstains",
     )
     rank_parser.add_argument(
         "--max-positional-bias",
@@ -480,34 +470,12 @@ def _register_rank_parser(
         action="store_true",
         help="Verify the winning candidate against --rubric with a post-ranking LogitGate",
     )
-    rank_parser.add_argument(
-        "--profile",
-        type=str,
-        default=None,
-        help="Path to a CalibrationProfile JSON file",
-    )
-    rank_parser.add_argument(
-        "--backend",
-        type=str,
-        default=None,
-        help="Backend specifier (defaults to LOGITGATE_BACKEND or stub://default)",
-    )
-    rank_parser.add_argument(
-        "--model",
-        type=str,
-        default=None,
-        help="Optional model name for backend",
-    )
-    rank_parser.add_argument(
-        "--telemetry-out",
-        type=str,
-        default=None,
-        help="Optional JSONL path to append structured verdict telemetry",
-    )
-    rank_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Output BestOfNResult, probabilities, and traces in JSON format",
+    _add_calibration_args(rank_parser, include_bundle=False)
+    _add_backend_args(rank_parser)
+    _add_telemetry_cache_args(rank_parser, include_cache=False)
+    _add_json_arg(
+        rank_parser,
+        help_text="Output BestOfNResult, probabilities, and traces in JSON format",
     )
     return rank_parser
 
@@ -519,14 +487,18 @@ def _register_telemetry_parser(
         "telemetry",
         help="Summarize production telemetry, export SFT/DPO datasets, or zero-call recalibrate profiles",
     )
-    tel_sub = telemetry_parser.add_subparsers(dest="telemetry_command", help="Telemetry subcommands")
+    tel_sub = telemetry_parser.add_subparsers(
+        dest="telemetry_command",
+        required=True,
+        help="Telemetry subcommands",
+    )
 
     tel_summary = tel_sub.add_parser(
         "summary",
         help="Compute pass/escalation/discrepancy/latency summary from a telemetry JSONL file",
     )
     tel_summary.add_argument("input_path", help="Path to telemetry JSONL file")
-    tel_summary.add_argument("--json", action="store_true", help="Output summary as JSON")
+    _add_json_arg(tel_summary, help_text="Output summary as JSON")
 
     tel_export = tel_sub.add_parser(
         "export",
@@ -557,7 +529,7 @@ def _register_telemetry_parser(
         action="store_true",
         help="Export only student/teacher disagreements, omitting concordant ambiguous resolutions",
     )
-    tel_export.add_argument("--json", action="store_true", help="Output export metadata as JSON")
+    _add_json_arg(tel_export, help_text="Output export metadata as JSON")
 
     tel_recal = tel_sub.add_parser(
         "recalibrate",
@@ -584,7 +556,7 @@ def _register_telemetry_parser(
         action="store_true",
         help="Keep duplicate (rubric, candidate) escalations during fitting",
     )
-    tel_recal.add_argument("--json", action="store_true", help="Output CalibrationProfile as JSON")
+    _add_json_arg(tel_recal, help_text="Output CalibrationProfile as JSON")
 
     tel_drift = tel_sub.add_parser(
         "drift",
@@ -621,7 +593,7 @@ def _register_telemetry_parser(
         action="store_true",
         help="Exit with code 1 when drift_detected is True (for CI/monitoring gates)",
     )
-    tel_drift.add_argument("--json", action="store_true", help="Output DriftReport as JSON")
+    _add_json_arg(tel_drift, help_text="Output DriftReport as JSON")
     return telemetry_parser
 
 
@@ -696,30 +668,12 @@ def _register_stream_parser(
         default=None,
         help="Fail probability threshold",
     )
-    stream_parser.add_argument(
-        "--profile",
-        type=str,
-        default=None,
-        help="Optional CalibrationProfile JSON path",
+    _add_calibration_args(
+        stream_parser,
+        profile_help="Optional CalibrationProfile JSON path",
+        bundle_help="Optional DistillationBundle JSON path",
     )
-    stream_parser.add_argument(
-        "--bundle",
-        type=str,
-        default=None,
-        help="Optional DistillationBundle JSON path",
-    )
-    stream_parser.add_argument(
-        "--backend",
-        type=str,
-        default=None,
-        help="Backend specifier (defaults to LOGITGATE_BACKEND or stub://default)",
-    )
-    stream_parser.add_argument(
-        "--model",
-        type=str,
-        default=None,
-        help="Optional model name for backend",
-    )
+    _add_backend_args(stream_parser)
     stream_parser.add_argument(
         "--judge-backend",
         type=str,
@@ -732,27 +686,18 @@ def _register_stream_parser(
         default=None,
         help="Optional Tier-2 JudgeGate model name",
     )
-    stream_parser.add_argument(
-        "--cache",
-        type=str,
-        default=None,
-        help="Optional SQLite VerdictCache path (or 'memory' for in-process LRU)",
-    )
-    stream_parser.add_argument(
-        "--telemetry-out",
-        type=str,
-        default=None,
-        help="Optional JSONL path to append structured stream telemetry",
+    _add_telemetry_cache_args(
+        stream_parser,
+        telemetry_help="Optional JSONL path to append structured stream telemetry",
     )
     stream_parser.add_argument(
         "--quiet-stream",
         action="store_true",
         help="Suppress printing yielded text before summary output",
     )
-    stream_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Output StreamGuardSummary and yielded text in JSON format",
+    _add_json_arg(
+        stream_parser,
+        help_text="Output StreamGuardSummary and yielded text in JSON format",
     )
     return stream_parser
 
@@ -789,17 +734,10 @@ def _register_distill_parser(
         type=str,
         help="Output path for the compiled DistillationBundle JSON file",
     )
-    distill_compile.add_argument(
-        "--backend",
-        type=str,
-        default=None,
-        help="Optional student backend specifier to fit a 5-feature LogitMetaCalibrator on --dataset",
-    )
-    distill_compile.add_argument(
-        "--model",
-        type=str,
-        default=None,
-        help="Optional student model identifier",
+    _add_backend_args(
+        distill_compile,
+        backend_help="Optional student backend specifier to fit a 5-feature LogitMetaCalibrator on --dataset",
+        model_help="Optional student model identifier",
     )
     distill_compile.add_argument(
         "--teacher-model",
@@ -841,7 +779,7 @@ def _register_distill_parser(
         action="store_true",
         help="Omit LogitMetaCalibrator (compile 100% model-agnostic DistilledAnchorBank only)",
     )
-    distill_compile.add_argument("--json", action="store_true", help="Output bundle metadata as JSON")
+    _add_json_arg(distill_compile, help_text="Output bundle metadata as JSON")
 
     distill_lora = distill_sub.add_parser(
         "train-lora",
@@ -884,7 +822,7 @@ def _register_distill_parser(
         help="Optional Ollama base tag written into Modelfile.ollama FROM line",
     )
     distill_lora.add_argument("--device", type=str, default="auto", help="Compute device (auto, cpu, cuda, mps)")
-    distill_lora.add_argument("--json", action="store_true", help="Output LoRADistillManifest as JSON")
+    _add_json_arg(distill_lora, help_text="Output LoRADistillManifest as JSON")
     return distill_parser
 
 

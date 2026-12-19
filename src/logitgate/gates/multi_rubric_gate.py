@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal
 
 from logitgate.backends.base import LogitBackend
 from logitgate.exceptions import ConfigurationError
+from logitgate.gates._logit_common import (
+    UnsupportedLogprobsPolicy,
+    resolve_rag_kwargs,
+    validate_rag_context_and_query,
+)
 from logitgate.gates.base import BaseGate
-from logitgate.gates.logit_gate import UnsupportedLogprobsPolicy, _validate_rag_context_and_query
 from logitgate.models import DecisionStatus, LayerTrace, Verdict
-from logitgate.snapshot import persist_failure_snapshot
 
 if TYPE_CHECKING:
     from logitgate.calibration.adaptive import AdaptiveConformalController
@@ -19,25 +22,35 @@ if TYPE_CHECKING:
     from logitgate.distill.meta_calibrator import LogitMetaCalibrator
     from logitgate.gates.logit_gate import LogitGate
 
+MultiRubricAggregation = Literal["all", "any", "mean"]
+
 
 class MultiRubricGate(BaseGate):
-    """Checks several atomic rubrics against one candidate; passes only if every rubric passes.
+    """Checks several atomic rubrics against one candidate and aggregates their verdicts.
 
     Prefer this to one compound rubric ("is it typed AND documented AND safe?"). A compound
     question blends independent signals into one logit, and a strong "yes" on two criteria can
     mask a "no" on the third. Here each rubric gets its own debiased read, and all reads share
-    the candidate's KV-cache prefix (see `LogitGate.evaluate_batch`).
+    the candidate's KV-cache prefix (see `LogitGate.evaluate_rubrics`).
 
-    Aggregation is weakest-link: any FAILED rubric gives FAILED, otherwise any AMBIGUOUS gives
-    AMBIGUOUS, and probability is the minimum across rubrics. One trace per rubric is
-    recorded (metadata["rubric"]), so `logitgate explain` shows which criterion failed.
+    Aggregation modes:
+        - ``"all"`` (default): weakest-link — any FAILED gives FAILED, else any AMBIGUOUS gives
+          AMBIGUOUS, else PASSED; probability is the minimum across rubrics.
+        - ``"any"``: passes if any rubric passes; otherwise AMBIGUOUS if any is AMBIGUOUS, else
+          FAILED; probability is the maximum across rubrics.
+        - ``"mean"``: averages rubric probabilities (``mean_prob``); PASSED if
+          ``mean_prob >= pass_threshold``, FAILED if ``mean_prob <= fail_threshold``, else
+          AMBIGUOUS.
 
-    Inside a `Cascade`, a downstream `JudgeGate` inherits all rubrics as a bulleted list.
+    One trace per rubric is recorded (``metadata["rubric"]``), so ``logitgate explain`` shows
+    which criterion failed. Inside a ``Cascade``, a downstream ``JudgeGate`` inherits all
+    rubrics as a bulleted list.
 
     Args:
         rubrics: Atomic yes/no criteria, one question each.
         name: Identifier for this gate instance.
-        **options: Any `LogitGate` option (backend, model, pass_threshold,
+        aggregation: How to combine per-rubric verdicts (``"all"``, ``"any"``, or ``"mean"``).
+        **options: Any ``LogitGate`` option (backend, model, pass_threshold,
             fail_threshold, symmetric_debiasing, logit_temperature, preset...).
     """
 
@@ -46,6 +59,7 @@ class MultiRubricGate(BaseGate):
         rubrics: Sequence[str],
         name: str = "MultiRubricGate",
         *,
+        aggregation: MultiRubricAggregation = "all",
         context: str | Sequence[str] | None = None,
         query: str | None = None,
         on_unsupported_logprobs: UnsupportedLogprobsPolicy = "raise",
@@ -56,14 +70,21 @@ class MultiRubricGate(BaseGate):
     ) -> None:
         if not isinstance(fail_fast, bool):
             raise ConfigurationError(f"fail_fast must be a bool, got {fail_fast!r}")
+        if aggregation not in ("all", "any", "mean"):
+            raise ConfigurationError(
+                f"Invalid aggregation '{aggregation}'. Must be one of ['all', 'any', 'mean']"
+            )
         if isinstance(rubrics, (str, bytes)):
-            raise ConfigurationError("MultiRubricGate rubrics must be a sequence of strings, not a single string")
+            raise ConfigurationError(
+                "MultiRubricGate rubrics must be a sequence of strings, not a single string"
+            )
         cleaned = [r.strip() for r in rubrics if isinstance(r, str) and r.strip()]
         if len(cleaned) != len(rubrics) or not cleaned:
             raise ConfigurationError("MultiRubricGate needs one or more non-empty rubric strings")
-        _validate_rag_context_and_query(context, query)
+        validate_rag_context_and_query(context, query)
         self.rubrics = cleaned
         self.name = name
+        self.aggregation: MultiRubricAggregation = aggregation
         self.fail_fast = fail_fast
         self.context = context
         self.query = query
@@ -84,6 +105,72 @@ class MultiRubricGate(BaseGate):
         self._owns_backend = False
         self._owns_cache = False
         self._owns_sink = False
+
+    def evaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
+        from logitgate.cache import lookup_cached_verdict
+
+        call_kwargs = self._resolve_rag_kwargs(kwargs)
+        self._gate._ensure_calibrated()
+        hit = lookup_cached_verdict(
+            self, candidate, gate_cache=self.cache, call_kwargs=call_kwargs
+        )
+        if hit is not None:
+            return self._finalize_verdict(
+                hit,
+                candidate,
+                call_kwargs=call_kwargs,
+                rubric_text=self.rubric,
+                cache_hit=True,
+                model_override=self.model,
+            )
+        t0 = time.perf_counter()
+        verdicts = self._evaluate_each_resolved(candidate, call_kwargs)
+        verdict = self._aggregate(verdicts, t0)
+        return self._finalize_verdict(
+            verdict,
+            candidate,
+            call_kwargs=call_kwargs,
+            rubric_text=self.rubric,
+            model_override=self.model,
+        )
+
+    async def aevaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
+        from logitgate.cache import lookup_cached_verdict
+
+        call_kwargs = self._resolve_rag_kwargs(kwargs)
+        await self._gate._aensure_calibrated()
+        hit = lookup_cached_verdict(
+            self, candidate, gate_cache=self.cache, call_kwargs=call_kwargs
+        )
+        if hit is not None:
+            return self._finalize_verdict(
+                hit,
+                candidate,
+                call_kwargs=call_kwargs,
+                rubric_text=self.rubric,
+                cache_hit=True,
+                model_override=self.model,
+            )
+        t0 = time.perf_counter()
+        verdicts = await self._aevaluate_each_resolved(candidate, call_kwargs)
+        verdict = self._aggregate(verdicts, t0)
+        return self._finalize_verdict(
+            verdict,
+            candidate,
+            call_kwargs=call_kwargs,
+            rubric_text=self.rubric,
+            model_override=self.model,
+        )
+
+    def evaluate_each(self, candidate: Any, **kwargs: Any) -> list[Verdict]:
+        """Per-rubric verdicts, in ``rubrics`` order."""
+        call_kwargs = self._resolve_rag_kwargs(kwargs)
+        return self._evaluate_each_resolved(candidate, call_kwargs)
+
+    async def aevaluate_each(self, candidate: Any, **kwargs: Any) -> list[Verdict]:
+        """Async per-rubric verdicts, in ``rubrics`` order."""
+        call_kwargs = self._resolve_rag_kwargs(kwargs)
+        return await self._aevaluate_each_resolved(candidate, call_kwargs)
 
     @property
     def sidecar_backend(self) -> LogitBackend | None:
@@ -165,20 +252,33 @@ class MultiRubricGate(BaseGate):
     def __repr__(self) -> str:
         return f"MultiRubricGate(rubrics={len(self.rubrics)}, backend={self.backend!r})"
 
-    def evaluate_each(self, candidate: Any, **kwargs: Any) -> list[Verdict]:
-        """Per-rubric verdicts, in `rubrics` order."""
-        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
-        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
-        _validate_rag_context_and_query(eff_context, eff_query)
-        kw = {**kwargs, "context": eff_context, "query": eff_query}
-        return self._gate.evaluate_batch(candidate, self.rubrics, fail_fast=self.fail_fast, **kw)
+    def replay_config(self) -> dict[str, Any]:
+        config = {k: v for k, v in self._gate.replay_config().items() if k != "rubric"}
+        return {
+            **config,
+            "gate_type": "MultiRubricGate",
+            "rubrics": list(self.rubrics),
+            "aggregation": self.aggregation,
+            "fail_fast": self.fail_fast,
+        }
 
-    async def aevaluate_each(self, candidate: Any, **kwargs: Any) -> list[Verdict]:
-        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
-        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
-        _validate_rag_context_and_query(eff_context, eff_query)
-        kw = {**kwargs, "context": eff_context, "query": eff_query}
-        return await self._gate.aevaluate_batch(candidate, self.rubrics, fail_fast=self.fail_fast, **kw)
+    def _resolve_rag_kwargs(self, kwargs: Mapping[str, Any]) -> dict[str, Any]:
+        eff_context, eff_query = resolve_rag_kwargs(kwargs, self.context, self.query)
+        return {**kwargs, "context": eff_context, "query": eff_query}
+
+    def _evaluate_each_resolved(
+        self, candidate: Any, call_kwargs: Mapping[str, Any]
+    ) -> list[Verdict]:
+        return self._gate.evaluate_rubrics(
+            candidate, self.rubrics, fail_fast=self.fail_fast, **call_kwargs
+        )
+
+    async def _aevaluate_each_resolved(
+        self, candidate: Any, call_kwargs: Mapping[str, Any]
+    ) -> list[Verdict]:
+        return await self._gate.aevaluate_rubrics(
+            candidate, self.rubrics, fail_fast=self.fail_fast, **call_kwargs
+        )
 
     def _aggregate(self, verdicts: Sequence[Verdict], t0: float) -> Verdict:
         traces: list[LayerTrace] = []
@@ -193,17 +293,43 @@ class MultiRubricGate(BaseGate):
                 for trace in v.traces
             )
         statuses = {v.status for v in verdicts}
-        if DecisionStatus.FAILED in statuses:
-            status = DecisionStatus.FAILED
-        elif DecisionStatus.AMBIGUOUS in statuses:
-            status = DecisionStatus.AMBIGUOUS
-        else:
-            status = DecisionStatus.PASSED
+        probs = [v.probability for v in verdicts if v.probability is not None]
+
+        if self.aggregation == "all":
+            if DecisionStatus.FAILED in statuses:
+                status = DecisionStatus.FAILED
+            elif DecisionStatus.AMBIGUOUS in statuses:
+                status = DecisionStatus.AMBIGUOUS
+            else:
+                status = DecisionStatus.PASSED
+            agg_prob: float | None = min(probs) if probs else None
+        elif self.aggregation == "any":
+            if DecisionStatus.PASSED in statuses:
+                status = DecisionStatus.PASSED
+            elif DecisionStatus.AMBIGUOUS in statuses:
+                status = DecisionStatus.AMBIGUOUS
+            else:
+                status = DecisionStatus.FAILED
+            agg_prob = max(probs) if probs else None
+        else:  # "mean"
+            if not probs:
+                status = DecisionStatus.AMBIGUOUS
+                agg_prob = None
+            else:
+                mean_prob = round(sum(probs) / len(probs), 4)
+                agg_prob = mean_prob
+                if mean_prob >= self.pass_threshold:
+                    status = DecisionStatus.PASSED
+                elif mean_prob <= self.fail_threshold:
+                    status = DecisionStatus.FAILED
+                else:
+                    status = DecisionStatus.AMBIGUOUS
+
         if self._gate.adaptive_controller is not None and traces:
             traces[0] = traces[0].model_copy(
                 update={"metadata": {**traces[0].metadata, "raw_l1_status": status.value}}
             )
-        probs = [v.probability for v in verdicts if v.probability is not None]
+
         unresolved = [
             f"{v.status.value.upper()} {rubric!r} (P={v.probability:.4f})"
             for rubric, v in zip(self.rubrics, verdicts, strict=False)
@@ -216,12 +342,14 @@ class MultiRubricGate(BaseGate):
             reason = f"{passed_count}/{total} rubrics passed (short-circuited at {evaluated}/{total})"
         else:
             reason = f"{passed_count}/{total} rubrics passed"
+        if self.aggregation == "mean" and agg_prob is not None:
+            reason += f" (mean_prob={agg_prob:.4f})"
         if unresolved:
             reason += "; " + "; ".join(unresolved)
         return Verdict(
             passed=status == DecisionStatus.PASSED,
             status=status,
-            probability=min(probs) if probs else None,
+            probability=agg_prob,
             triggered_layer=self.name,
             total_latency_ms=(time.perf_counter() - t0) * 1000.0,
             total_tokens_generated=0,
@@ -229,97 +357,5 @@ class MultiRubricGate(BaseGate):
             traces=traces,
         )
 
-    def replay_config(self) -> dict[str, Any]:
-        config = {k: v for k, v in self._gate.replay_config().items() if k != "rubric"}
-        return {
-            **config,
-            "gate_type": "MultiRubricGate",
-            "rubrics": list(self.rubrics),
-            "fail_fast": self.fail_fast,
-        }
 
-    def _snapshot(
-        self,
-        candidate: Any,
-        verdict: Verdict,
-        kwargs: dict[str, Any],
-        *,
-        _is_cache_hit: bool = False,
-    ) -> Verdict:
-        from logitgate.cache import store_cached_verdict
-        from logitgate.telemetry.sinks import emit_verdict_telemetry
-
-        call_kw = kwargs
-        if _is_cache_hit:
-            raw_tags = kwargs.get("telemetry_tags")
-            merged_tags = dict(raw_tags) if isinstance(raw_tags, dict) else {}
-            merged_tags["cache_hit"] = True
-            call_kw = {**kwargs, "telemetry_tags": merged_tags}
-        else:
-            store_cached_verdict(
-                self, candidate, verdict, gate_cache=self.cache, call_kwargs=kwargs
-            )
-
-        emit_verdict_telemetry(
-            verdict,
-            candidate=candidate,
-            gate_name=self.name,
-            gate_type="MultiRubricGate",
-            rubric=self.rubric,
-            model=self.model,
-            backend=self.backend,
-            gate_sink=self.telemetry_sink,
-            call_kwargs=call_kw,
-        )
-        if verdict.passed:
-            return verdict
-        return persist_failure_snapshot(
-            verdict,
-            candidate=candidate,
-            rubric=self.rubric,
-            gate_config=self.replay_config(),
-            save_on_fail=kwargs.get("save_on_fail", self.save_on_fail),
-            test_name=kwargs.get("test_name"),
-            snapshot_dir=kwargs.get("snapshot_dir"),
-        )
-
-    def evaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
-        from logitgate.cache import lookup_cached_verdict
-
-        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
-        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
-        _validate_rag_context_and_query(eff_context, eff_query)
-        call_kwargs = {**kwargs, "context": eff_context, "query": eff_query}
-
-        self._gate._ensure_calibrated()
-        hit = lookup_cached_verdict(
-            self, candidate, gate_cache=self.cache, call_kwargs=call_kwargs
-        )
-        if hit is not None:
-            return self._snapshot(candidate, hit, call_kwargs, _is_cache_hit=True)
-        t0 = time.perf_counter()
-        return self._snapshot(
-            candidate, self._aggregate(self.evaluate_each(candidate, **call_kwargs), t0), call_kwargs
-        )
-
-    async def aevaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
-        from logitgate.cache import lookup_cached_verdict
-
-        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
-        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
-        _validate_rag_context_and_query(eff_context, eff_query)
-        call_kwargs = {**kwargs, "context": eff_context, "query": eff_query}
-
-        await self._gate._aensure_calibrated()
-        hit = lookup_cached_verdict(
-            self, candidate, gate_cache=self.cache, call_kwargs=call_kwargs
-        )
-        if hit is not None:
-            return self._snapshot(candidate, hit, call_kwargs, _is_cache_hit=True)
-        t0 = time.perf_counter()
-        return self._snapshot(
-            candidate, self._aggregate(await self.aevaluate_each(candidate, **call_kwargs), t0), call_kwargs
-        )
-
-
-__all__ = ["MultiRubricGate"]
+__all__ = ["MultiRubricAggregation", "MultiRubricGate"]

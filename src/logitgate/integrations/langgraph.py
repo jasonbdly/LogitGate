@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
@@ -10,19 +11,36 @@ from logitgate.models import DecisionStatus, Verdict
 _MISSING = object()
 
 
+def _available_state_keys(state: Any) -> list[str]:
+    if isinstance(state, Mapping):
+        return sorted(map(str, state.keys()))
+
+    model_fields = getattr(type(state), "model_fields", None)
+    if isinstance(model_fields, Mapping) and model_fields:
+        return sorted(map(str, model_fields.keys()))
+
+    if dataclasses.is_dataclass(state) and not isinstance(state, type):
+        return sorted(f.name for f in dataclasses.fields(state))
+
+    try:
+        inst_vars = vars(state)
+    except TypeError:
+        inst_vars = None
+    if isinstance(inst_vars, Mapping) and inst_vars:
+        return sorted(k for k in inst_vars if not k.startswith("_"))
+
+    return sorted(k for k in dir(state) if not k.startswith("_"))
+
+
 def _extract(state: Mapping[str, Any] | Any, state_key: str) -> Any:
     """Pulls the candidate out of a LangGraph state (TypedDict/dict or object/Pydantic state).
 
     A missing key raises instead of falling back to the whole state. Otherwise a typo in
     ``state_key`` would make the gate quietly judge the entire state dict.
     """
-    if isinstance(state, Mapping):
-        value = state.get(state_key, _MISSING)
-        available = sorted(map(str, state.keys()))
-    else:
-        value = getattr(state, state_key, _MISSING)
-        available = sorted(k for k in dir(state) if not k.startswith("_"))
+    value = state.get(state_key, _MISSING) if isinstance(state, Mapping) else getattr(state, state_key, _MISSING)
     if value is _MISSING:
+        available = _available_state_keys(state)
         raise KeyError(f"LangGraph state has no {state_key!r} to evaluate; available keys: {available}")
     return value
 

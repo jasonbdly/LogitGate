@@ -32,8 +32,7 @@ from logitgate.calibration.conformal import (
     load_calibration_dataset,
     min_samples_per_class,
 )
-from logitgate.debiasing.inversion import compile_binary_prompt
-from logitgate.debiasing.permutation import (
+from logitgate.calibration.temperature import (
     UNIVERSAL_MULTICLASS_CALIBRATION_DATASET,
     CalibrationResult,
     _debiased_multiclass_accum,
@@ -42,11 +41,12 @@ from logitgate.debiasing.permutation import (
     _persist_calibration_profile,
     aauto_calibrate_backend,
     auto_calibrate_backend,
-    combine_symmetric_log_odds,
     fit_calibration,
     get_model_temperature,
     has_known_or_cached_temperature,
 )
+from logitgate.debiasing.inversion import compile_binary_prompt
+from logitgate.debiasing.permutation import combine_symmetric_log_odds
 from logitgate.debiasing.softmax import (
     compute_binary_log_odds,
     has_any_target_token,

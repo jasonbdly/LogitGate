@@ -117,17 +117,17 @@ def test_choice_gate_repr() -> None:
 
 
 def test_score_gate_repr() -> None:
-    """ScoreGate.__repr__ displays scale range, threshold, and backend."""
+    """ScoreGate.__repr__ displays scale range, pass_threshold, and backend."""
     gate = ScoreGate(
         rubric="Score code clarity from 1 to 5.",
         min_score=1,
         max_score=5,
-        threshold=4.0,
+        pass_threshold=4.0,
     )
     r = repr(gate)
     assert "ScoreGate" in r
     assert "range=[1..5]" in r
-    assert "threshold=4.0" in r
+    assert "pass_threshold=4.0" in r
 
 
 def test_judge_gate_repr() -> None:
@@ -238,10 +238,10 @@ def test_score_gate_validation() -> None:
         ScoreGate(rubric="Valid", min_score=5, max_score=1)
 
     # Threshold out of range
-    with pytest.raises(ValueError, match="threshold .* must be between min_score"):
-        ScoreGate(rubric="Valid", min_score=1, max_score=5, threshold=0.5)
-    with pytest.raises(ValueError, match="threshold .* must be between min_score"):
-        ScoreGate(rubric="Valid", min_score=1, max_score=5, threshold=5.5)
+    with pytest.raises(ValueError, match="pass_threshold .* must be between min_score"):
+        ScoreGate(rubric="Valid", min_score=1, max_score=5, pass_threshold=0.5)
+    with pytest.raises(ValueError, match="pass_threshold .* must be between min_score"):
+        ScoreGate(rubric="Valid", min_score=1, max_score=5, pass_threshold=5.5)
 
     # Invalid temperature
     with pytest.raises(ValueError, match="logit_temperature must be positive"):
@@ -361,7 +361,7 @@ async def test_aevaluate_batch_stampede_prevention() -> None:
     backend = StubBackend(default_prob=0.95)
     gate = LogitGate(rubric="Base rubric", backend=backend)
     rubrics = ["Rubric 1", "Rubric 2", "Rubric 3"]
-    verdicts = await gate.aevaluate_batch("Candidate artifact", rubrics)
+    verdicts = await gate.aevaluate_rubrics("Candidate artifact", rubrics)
     assert len(verdicts) == 3
     assert all(v.passed for v in verdicts)
 
@@ -643,7 +643,7 @@ def test_logit_gate_save_on_fail(tmp_path: Path) -> None:
 def test_logit_gate_configure_save_failures(tmp_path: Path) -> None:
     from logitgate.config import configure, reset_config
 
-    configure(save_failures=True, snapshot_dir=str(tmp_path / "global_fails"))
+    configure(save_on_fail=True, snapshot_dir=str(tmp_path / "global_fails"))
     try:
         gate = LogitGate(rubric="Must be valid", backend=StubBackend(default_prob=0.10))
         verdict = gate.evaluate("invalid data")
@@ -680,7 +680,7 @@ def test_pytest_plugin_check_save_snapshot_failure(tmp_path: Path, monkeypatch: 
     monkeypatch.setenv("LOGITGATE_SNAPSHOT_DIR", str(tmp_path / "check_fails"))
     reset_snapshot_notices()
 
-    @check("Must pass criteria", backend=StubBackend(default_prob=0.05), save_snapshot=True)
+    @check("Must pass criteria", backend=StubBackend(default_prob=0.05), save_on_fail=True)
     def my_flaky_test() -> str:
         return "failing candidate"
 

@@ -387,10 +387,10 @@ def test_v0120_audit_remediations_security_math_and_io(tmp_path: Path) -> None:
         VerdictSnapshot,
         audit_benchmark_dataset,
         calibrate_cascade_thresholds,
-        compile_cot_binary_prompt,
         compute_ks_two_sample,
         load_calibration_dataset,
     )
+    from logitgate.debiasing.inversion import compile_cot_binary_prompt
     from logitgate.debiasing.permutation import _fit_multiclass_temperature
     from logitgate.debiasing.softmax import has_finite_logprobs, logsumexp
 

@@ -89,8 +89,9 @@ with cascade:
     print(f"Triggered layer: {verdict.triggered_layer}")
 ```
 
-### Routing Modes
+### Routing Modes & Construction
 
+- **Flexible Construction & Ownership**: Compose pipelines via `ASTGate(...) >> LogitGate(...) >> JudgeGate(...)`, or call `Cascade(g1, g2)`, `Cascade([g1, g2])`, or `Cascade(gates=[g1, g2], name="MyPipeline")` directly (`name` is keyword-only). `Cascade` rejects unknown keyword arguments and unused sidecar parameters when explicit gates are passed (`ConfigurationError`), and never closes caller-injected gates on `close()` / `aclose()`.
 - `trigger="on_ambiguous_only"` (Default): Layer 2 executes only when Layer 1 confidence is ambiguous (`fail_threshold < P < pass_threshold`). Decisive passes and fails exit immediately.
 - `trigger="on_ambiguous_or_fail"`: Layer 2 executes on both ambiguity and failure.
 - `allow_fail_override=True`: Allows Layer 2 `JudgeGate` to adjudicate and rescue Layer 1 false negatives while keeping Layer 0 AST structural failures final.
@@ -130,6 +131,7 @@ print(f"Distribution: {verdict.choice_probabilities}")
 ### Key Parameters & Invariants
 
 - `permutation_mode="derangement"`: Shifts options circularly ($shift = \max(1, K // 2)$) on Pass 2 so no option remains pinned to the same letter slot on odd $K$.
+- `pass_choices`: Optional `Sequence[str]` of option keys treated as `PASSED` (any other winning choice marks `FAILED`).
 - `min_confidence`: Rejects with `DecisionStatus.AMBIGUOUS` if top choice probability is below this threshold.
 - `min_margin`: Rejects with `DecisionStatus.AMBIGUOUS` if difference between top and second choice is below this margin.
 
@@ -156,7 +158,7 @@ scorer = ScoreGate(
     rubric="Rate code clarity and type safety from 1 (broken) to 5 (production-ready):",
     min_score=1,
     max_score=5,
-    threshold=4.0,
+    pass_threshold=4.0,
     fail_threshold=2.5,
     max_score_std=1.25,
     symmetric_debiasing=True,
@@ -203,9 +205,10 @@ for rubric, v in zip(rubrics, gate.evaluate_each(candidate), strict=True):
     print(f"[{v.status.value.upper()}] P={prob_str} | {rubric}")
 ```
 
-### Weakest-Link Aggregation & `fail_fast`
+### Aggregation Modes & `fail_fast`
 
-- **Weakest-link verdict**: `MultiRubricGate` passes only when every criterion passes (`PASSED`); any `FAILED` rubric fails the overall verdict, any `AMBIGUOUS` rubric without failures marks it `AMBIGUOUS`, and `verdict.probability` equals the minimum probability across rubrics.
+- **`aggregation="all"` (Default, weakest-link)**: Passes only when every criterion passes (`PASSED`); any `FAILED` rubric fails the overall verdict, any `AMBIGUOUS` rubric without failures marks it `AMBIGUOUS`, and `verdict.probability` equals the minimum probability across rubrics.
+- **`aggregation="any"` & `aggregation="mean"`**: `"any"` passes if at least one rubric passes (using the maximum probability); `"mean"` averages rubric probabilities against the gate's `pass_threshold` / `fail_threshold`.
 - **`fail_fast=True`**: Stops sequential evaluation immediately on the first `FAILED` rubric instead of scoring remaining criteria.
 - `**options`: Forwards any `LogitGate` keyword argument (`pass_threshold`, `fail_threshold`, `backend`, `model`, `symmetric_debiasing`) to the shared evaluator.
 
@@ -243,6 +246,8 @@ selection = best_of_n.select(candidates)
 print(f"Selected candidate: {selection.winner}")
 ```
 
+Both `RankGate` and `BestOfNGate` accept `context: str | Sequence[str] | None`, `query: str | None`, `on_unsupported_logprobs`, `sidecar_backend`, and `sidecar_model`, and return a `RankResult` (alias of `BestOfNResult`).
+
 ---
 
 ## 7. Batch Evaluation (`evaluate_batch` & `aevaluate_batch`)
@@ -273,8 +278,8 @@ asyncio.run(run_batch())
 
 ### Concurrency Guarantees
 
-- **Bounded Fan-Out vs. Shared-Prefix Warmup**: Candidate batching (`aevaluate_batch(candidates=...)`) fans out concurrently across items bounded by `max_concurrency` (`asyncio.Semaphore`), whereas multi-rubric batching (`aevaluate_batch(candidate, rubrics)` and `MultiRubricGate`) evaluates rubric 0 first to populate the shared candidate prefix in KV-cache before fanning out the remaining rubrics.
-- **Fault Isolation**: With `on_error="abstain"`, unexpected per-item exceptions isolate to `DecisionStatus.AMBIGUOUS` with the exception message recorded in `trace.metadata["abstained_reason"]`. `BaseException` subclasses (`asyncio.CancelledError`, `KeyboardInterrupt`) are never swallowed.
+- **Bounded Fan-Out vs. Shared-Prefix Warmup**: Candidate batching (`evaluate_batch(candidates)` / `aevaluate_batch(candidates)`) fans out concurrently across items bounded by `max_concurrency` (`asyncio.Semaphore`), whereas multi-rubric evaluation (`evaluate_rubrics(candidate, rubrics)` / `aevaluate_rubrics(candidate, rubrics)` and `MultiRubricGate`) evaluates rubric 0 first to populate the shared candidate prefix in KV-cache before fanning out the remaining rubrics.
+- **Fault Isolation**: With `on_error="abstain"`, unexpected per-item exceptions isolate to `DecisionStatus.AMBIGUOUS` with the exception message exposed on `verdict.abstained_reason` (backed by `trace.metadata["abstained_reason"]`). `BaseException` subclasses (`asyncio.CancelledError`, `KeyboardInterrupt`) are never swallowed.
 
 ---
 

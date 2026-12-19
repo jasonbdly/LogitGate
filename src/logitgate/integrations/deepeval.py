@@ -1,117 +1,29 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Any, Literal, overload
 
 from logitgate.backends.base import LogitBackend
-from logitgate.gates.logit_gate import ChoiceGate, LogitGate, ScoreGate
+from logitgate.gates.choice_gate import ChoiceGate
+from logitgate.gates.logit_gate import LogitGate
+from logitgate.gates.score_gate import ScoreGate
+from logitgate.integrations._deepeval_stubs import (
+    _DEEPEVAL_AVAILABLE,
+    BaseMetric,
+    ChoiceAnswer,
+    ChoiceQuestion,
+    DeepEvalBaseSystemOneModel,
+    LLMTestCase,
+    NoulAnswer,
+    NoulQuestion,
+    ScoreAnswer,
+    ScoreQuestion,
+    SystemOneAnswers,
+    SystemOneQuestion,
+)
+from logitgate.models import Verdict
 
-# Graceful optional imports for DeepEval
-try:
-    from deepeval.metrics import BaseMetric
-    from deepeval.models import DeepEvalBaseSystemOneModel
-    from deepeval.models.system_one.schema import (
-        ChoiceAnswer,
-        ChoiceQuestion,
-        NoulAnswer,
-        NoulQuestion,
-        ScoreAnswer,
-        ScoreQuestion,
-        SystemOneAnswers,
-        SystemOneQuestion,
-    )
-    from deepeval.test_case import LLMTestCase
-    _DEEPEVAL_AVAILABLE = True
-except ImportError:
-    _DEEPEVAL_AVAILABLE = False
-
-    class BaseMetric:  # type: ignore[no-redef]
-        def __init__(self) -> None:
-            pass
-
-    class DeepEvalBaseSystemOneModel:  # type: ignore[no-redef]
-        def __init__(self, model: str = "default") -> None:
-            self.model = model
-
-    class NoulAnswer:  # type: ignore[no-redef]
-        def __init__(self, probability: float = 0.5) -> None:
-            self.probability = probability
-
-    class ChoiceAnswer:  # type: ignore[no-redef]
-        def __init__(
-            self,
-            choice: str = "A",
-            probabilities: dict[str, float] | None = None,
-            confidence: float = 1.0,
-        ) -> None:
-            self.choice = choice
-            self.probabilities = probabilities or {}
-            self.confidence = confidence
-
-    class ScoreAnswer:  # type: ignore[no-redef]
-        def __init__(
-            self,
-            score: float = 3.0,
-            probabilities: dict[Any, float] | None = None,
-            confidence: float = 1.0,
-        ) -> None:
-            self.score = score
-            self.probabilities = probabilities or {}
-            self.confidence = confidence
-
-    class NoulQuestion:  # type: ignore[no-redef]
-        def __init__(self, instructions: str = "", statement: str = "") -> None:
-            self.instructions = instructions or statement
-            self.statement = statement or instructions
-
-    class ChoiceQuestion:  # type: ignore[no-redef]
-        def __init__(
-            self,
-            question: str = "",
-            options: dict[str, str] | None = None,
-            instructions: str = "",
-            statement: str = "",
-        ) -> None:
-            self.question = question or instructions or statement
-            self.instructions = instructions or question or statement
-            self.statement = statement or question or instructions
-            self.options = options or {}
-
-    class ScoreQuestion:  # type: ignore[no-redef]
-        def __init__(
-            self,
-            rubric: str = "",
-            min_score: int = 1,
-            max_score: int = 5,
-            instructions: str = "",
-            statement: str = "",
-        ) -> None:
-            self.rubric = rubric or instructions or statement
-            self.instructions = instructions or rubric or statement
-            self.statement = statement or rubric or instructions
-            self.min_score = min_score
-            self.max_score = max_score
-
-    class SystemOneAnswers:  # type: ignore[no-redef]
-        def __init__(
-            self,
-            nouls: dict[str, Any] | None = None,
-            choices: dict[str, Any] | None = None,
-            scores: dict[str, Any] | None = None,
-        ) -> None:
-            self.nouls = nouls or {}
-            if choices is not None:
-                self.choices = choices
-            if scores is not None:
-                self.scores = scores
-
-    class SystemOneQuestion(NoulQuestion):  # type: ignore[no-redef]
-        pass
-
-    class LLMTestCase:  # type: ignore[no-redef]
-        def __init__(self, input: str = "", actual_output: str = "") -> None:  # noqa: A002
-            self.input = input
-            self.actual_output = actual_output
+_ESTIMATED_LOGIT_COST_USD: float = 0.0001
 
 
 class LogitGateSystemOneModel(DeepEvalBaseSystemOneModel):
@@ -125,17 +37,19 @@ class LogitGateSystemOneModel(DeepEvalBaseSystemOneModel):
         model_name: str | None = None,
         api_base: str | None = None,
         backend: str | LogitBackend | None = None,
-        symmetric: bool = True,
+        symmetric_debiasing: bool = True,
         logit_temperature: float | Literal["auto"] | None = None,
     ) -> None:
         self.api_base = api_base or "http://localhost:11434"
-        self.symmetric = symmetric
+        self.symmetric_debiasing = symmetric_debiasing
         self.logit_temperature = logit_temperature
+        self._closed: bool = False
 
         if backend is not None:
             from logitgate.backends.base import resolve_logit_backend
             from logitgate.config import get_default_model
 
+            self._owns_backend: bool = not isinstance(backend, LogitBackend)
             self.backend = resolve_logit_backend(backend, model=model_name)
             self.model_name = (
                 model_name
@@ -148,6 +62,7 @@ class LogitGateSystemOneModel(DeepEvalBaseSystemOneModel):
             from logitgate.backends.ollama import OllamaBackend
             from logitgate.config import get_default_model
 
+            self._owns_backend = True
             self.model_name = model_name or get_default_model() or "qwen2.5:7b"
             self.backend = OllamaBackend(base_url=api_base, model=self.model_name)
         else:
@@ -159,6 +74,7 @@ class LogitGateSystemOneModel(DeepEvalBaseSystemOneModel):
                 is_backend_implicit,
             )
 
+            self._owns_backend = True
             global_backend = get_default_backend()
             has_global_backend = bool(global_backend) and not is_backend_implicit()
             if has_global_backend:
@@ -174,6 +90,32 @@ class LogitGateSystemOneModel(DeepEvalBaseSystemOneModel):
                 self.model_name = model_name or get_default_model() or "qwen2.5:7b"
                 self.backend = OllamaBackend(base_url=self.api_base, model=self.model_name)
         super().__init__(model=self.model_name)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._owns_backend:
+            self.backend.close()
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._owns_backend:
+            await self.backend.aclose()
+
+    def __enter__(self) -> LogitGateSystemOneModel:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    async def __aenter__(self) -> LogitGateSystemOneModel:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.aclose()
 
     def load_model(self) -> None:
         return None
@@ -215,6 +157,119 @@ class LogitGateSystemOneModel(DeepEvalBaseSystemOneModel):
             return int(q.min_score), int(q.max_score)
         return None
 
+    @overload
+    def _make_gate(
+        self,
+        kind: Literal["choice"],
+        statement: str,
+        *,
+        options: Mapping[str, str],
+        score_bounds: None = None,
+    ) -> ChoiceGate: ...
+
+    @overload
+    def _make_gate(
+        self,
+        kind: Literal["score"],
+        statement: str,
+        *,
+        options: None = None,
+        score_bounds: tuple[int, int],
+    ) -> ScoreGate: ...
+
+    @overload
+    def _make_gate(
+        self,
+        kind: Literal["binary"],
+        statement: str,
+        *,
+        options: None = None,
+        score_bounds: None = None,
+    ) -> LogitGate: ...
+
+    def _make_gate(
+        self,
+        kind: Literal["choice", "score", "binary"],
+        statement: str,
+        *,
+        options: Mapping[str, str] | None = None,
+        score_bounds: tuple[int, int] | None = None,
+    ) -> ChoiceGate | ScoreGate | LogitGate:
+        if kind == "choice":
+            if options is None:
+                raise ValueError("options must be provided for choice gates")
+            return ChoiceGate(
+                question=statement,
+                options=options,
+                backend=self.backend,
+                model=self.model_name,
+                symmetric_debiasing=self.symmetric_debiasing,
+                logit_temperature=self.logit_temperature,
+            )
+        if kind == "score":
+            if score_bounds is None:
+                raise ValueError("score_bounds must be provided for score gates")
+            min_s, max_s = score_bounds
+            return ScoreGate(
+                rubric=statement,
+                min_score=min_s,
+                max_score=max_s,
+                pass_threshold=float(min_s),
+                backend=self.backend,
+                model=self.model_name,
+                symmetric_debiasing=self.symmetric_debiasing,
+                logit_temperature=self.logit_temperature,
+                save_on_fail=False,
+            )
+        return LogitGate(
+            rubric=statement,
+            backend=self.backend,
+            model=self.model_name,
+            symmetric_debiasing=self.symmetric_debiasing,
+            logit_temperature=self.logit_temperature,
+            save_on_fail=False,
+        )
+
+    @staticmethod
+    def _to_choice_answer(verdict: Verdict, options: Mapping[str, str]) -> ChoiceAnswer:
+        return ChoiceAnswer(
+            choice=verdict.choice or next(iter(options)),
+            probabilities=verdict.choice_probabilities or {},
+            confidence=verdict.probability if verdict.probability is not None else 1.0,
+        )
+
+    @staticmethod
+    def _to_score_answer(verdict: Verdict, min_score: int) -> ScoreAnswer:
+        raw_tok_probs = verdict.traces[-1].metadata.get("token_probabilities", {}) if verdict.traces else {}
+        int_probs = {int(k): float(val) for k, val in raw_tok_probs.items() if str(k).isdigit()}
+        max_tok_prob = max(int_probs.values()) if int_probs else 1.0
+        return ScoreAnswer(
+            score=verdict.score if verdict.score is not None else float(min_score),
+            probabilities=int_probs,
+            confidence=round(max_tok_prob, 4),
+        )
+
+    @staticmethod
+    def _to_noul_answer(verdict: Verdict) -> NoulAnswer:
+        p = verdict.probability if verdict.probability is not None else (1.0 if verdict.passed else 0.0)
+        return NoulAnswer(probability=round(p, 4))
+
+    @staticmethod
+    def _pack_answers(
+        nouls: dict[str, Any],
+        choices: dict[str, Any],
+        scores: dict[str, Any],
+    ) -> tuple[Any, float | None]:
+        ans_kwargs: dict[str, Any] = {"nouls": nouls}
+        if choices:
+            ans_kwargs["choices"] = choices
+        if scores:
+            ans_kwargs["scores"] = scores
+        try:
+            return SystemOneAnswers(**ans_kwargs), _ESTIMATED_LOGIT_COST_USD
+        except TypeError:
+            return SystemOneAnswers(nouls=nouls), _ESTIMATED_LOGIT_COST_USD
+
     def decide(
         self,
         state: Any,
@@ -229,83 +284,28 @@ class LogitGateSystemOneModel(DeepEvalBaseSystemOneModel):
             opts = self._extract_options(q)
             score_bounds = self._extract_score_bounds(q)
             if opts is not None:
-                c_gate = ChoiceGate(
-                    question=self._extract_statement(q),
-                    options=opts,
-                    backend=self.backend,
-                    model=self.model_name,
-                    symmetric_debiasing=self.symmetric,
-                    logit_temperature=self.logit_temperature,
-                )
-                v = c_gate.evaluate(state)
-                choices[q_id] = ChoiceAnswer(
-                    choice=v.choice or next(iter(opts)),
-                    probabilities=v.choice_probabilities or {},
-                    confidence=v.probability if v.probability is not None else 1.0,
-                )
+                c_gate = self._make_gate("choice", self._extract_statement(q), options=opts)
+                choices[q_id] = self._to_choice_answer(c_gate.evaluate(state), opts)
             elif score_bounds is not None:
-                min_s, max_s = score_bounds
-                s_gate = ScoreGate(
-                    rubric=self._extract_statement(q),
-                    min_score=min_s,
-                    max_score=max_s,
-                    threshold=float(min_s),
-                    backend=self.backend,
-                    model=self.model_name,
-                    symmetric_debiasing=self.symmetric,
-                    logit_temperature=self.logit_temperature,
-                    save_on_fail=False,
-                )
-                v = s_gate.evaluate(state, save_on_fail=False)
-                raw_tok_probs = v.traces[-1].metadata.get("token_probabilities", {}) if v.traces else {}
-                int_probs = {int(k): float(val) for k, val in raw_tok_probs.items() if str(k).isdigit()}
-                max_tok_prob = max(int_probs.values()) if int_probs else 1.0
-                scores[q_id] = ScoreAnswer(
-                    score=v.score if v.score is not None else float(min_s),
-                    probabilities=int_probs,
-                    confidence=round(max_tok_prob, 4),
+                s_gate = self._make_gate("score", self._extract_statement(q), score_bounds=score_bounds)
+                scores[q_id] = self._to_score_answer(
+                    s_gate.evaluate(state, save_on_fail=False), score_bounds[0]
                 )
             else:
                 binary_qids.append(q_id)
 
         if len(binary_qids) > 1:
             statements = [self._extract_statement(questions[qid]) for qid in binary_qids]
-            gate = LogitGate(
-                rubric=statements[0],
-                backend=self.backend,
-                model=self.model_name,
-                symmetric_debiasing=self.symmetric,
-                logit_temperature=self.logit_temperature,
-                save_on_fail=False,
-            )
-            verdicts = gate.evaluate_batch(state, statements)
+            gate = self._make_gate("binary", statements[0])
+            verdicts = gate.evaluate_rubrics(state, statements)
             for q_id, verdict in zip(binary_qids, verdicts, strict=True):
-                p = verdict.probability if verdict.probability is not None else (1.0 if verdict.passed else 0.0)
-                nouls[q_id] = NoulAnswer(probability=round(p, 4))
+                nouls[q_id] = self._to_noul_answer(verdict)
         elif len(binary_qids) == 1:
             q_id = binary_qids[0]
-            statement = self._extract_statement(questions[q_id])
-            gate = LogitGate(
-                rubric=statement,
-                backend=self.backend,
-                model=self.model_name,
-                symmetric_debiasing=self.symmetric,
-                logit_temperature=self.logit_temperature,
-                save_on_fail=False,
-            )
-            verdict = gate.evaluate(state, save_on_fail=False)
-            p = verdict.probability if verdict.probability is not None else (1.0 if verdict.passed else 0.0)
-            nouls[q_id] = NoulAnswer(probability=round(p, 4))
+            gate = self._make_gate("binary", self._extract_statement(questions[q_id]))
+            nouls[q_id] = self._to_noul_answer(gate.evaluate(state, save_on_fail=False))
 
-        ans_kwargs: dict[str, Any] = {"nouls": nouls}
-        if choices:
-            ans_kwargs["choices"] = choices
-        if scores:
-            ans_kwargs["scores"] = scores
-        try:
-            return SystemOneAnswers(**ans_kwargs), 0.0001
-        except TypeError:
-            return SystemOneAnswers(nouls=nouls), 0.0001
+        return self._pack_answers(nouls, choices, scores)
 
     async def a_decide(
         self,
@@ -342,83 +342,28 @@ class LogitGateSystemOneModel(DeepEvalBaseSystemOneModel):
             opts = self._extract_options(q)
             score_bounds = self._extract_score_bounds(q)
             if opts is not None:
-                c_gate = ChoiceGate(
-                    question=self._extract_statement(q),
-                    options=opts,
-                    backend=self.backend,
-                    model=self.model_name,
-                    symmetric_debiasing=self.symmetric,
-                    logit_temperature=self.logit_temperature,
-                )
-                v = await c_gate.aevaluate(state)
-                choices[q_id] = ChoiceAnswer(
-                    choice=v.choice or next(iter(opts)),
-                    probabilities=v.choice_probabilities or {},
-                    confidence=v.probability if v.probability is not None else 1.0,
-                )
+                c_gate = self._make_gate("choice", self._extract_statement(q), options=opts)
+                choices[q_id] = self._to_choice_answer(await c_gate.aevaluate(state), opts)
             elif score_bounds is not None:
-                min_s, max_s = score_bounds
-                s_gate = ScoreGate(
-                    rubric=self._extract_statement(q),
-                    min_score=min_s,
-                    max_score=max_s,
-                    threshold=float(min_s),
-                    backend=self.backend,
-                    model=self.model_name,
-                    symmetric_debiasing=self.symmetric,
-                    logit_temperature=self.logit_temperature,
-                    save_on_fail=False,
-                )
-                v = await s_gate.aevaluate(state, save_on_fail=False)
-                raw_tok_probs = v.traces[-1].metadata.get("token_probabilities", {}) if v.traces else {}
-                int_probs = {int(k): float(val) for k, val in raw_tok_probs.items() if str(k).isdigit()}
-                max_tok_prob = max(int_probs.values()) if int_probs else 1.0
-                scores[q_id] = ScoreAnswer(
-                    score=v.score if v.score is not None else float(min_s),
-                    probabilities=int_probs,
-                    confidence=round(max_tok_prob, 4),
+                s_gate = self._make_gate("score", self._extract_statement(q), score_bounds=score_bounds)
+                scores[q_id] = self._to_score_answer(
+                    await s_gate.aevaluate(state, save_on_fail=False), score_bounds[0]
                 )
             else:
                 binary_qids.append(q_id)
 
         if len(binary_qids) > 1:
             statements = [self._extract_statement(questions[qid]) for qid in binary_qids]
-            gate = LogitGate(
-                rubric=statements[0],
-                backend=self.backend,
-                model=self.model_name,
-                symmetric_debiasing=self.symmetric,
-                logit_temperature=self.logit_temperature,
-                save_on_fail=False,
-            )
-            verdicts = await gate.aevaluate_batch(state, statements)
+            gate = self._make_gate("binary", statements[0])
+            verdicts = await gate.aevaluate_rubrics(state, statements)
             for q_id, verdict in zip(binary_qids, verdicts, strict=True):
-                p = verdict.probability if verdict.probability is not None else (1.0 if verdict.passed else 0.0)
-                nouls[q_id] = NoulAnswer(probability=round(p, 4))
+                nouls[q_id] = self._to_noul_answer(verdict)
         elif len(binary_qids) == 1:
             q_id = binary_qids[0]
-            statement = self._extract_statement(questions[q_id])
-            gate = LogitGate(
-                rubric=statement,
-                backend=self.backend,
-                model=self.model_name,
-                symmetric_debiasing=self.symmetric,
-                logit_temperature=self.logit_temperature,
-                save_on_fail=False,
-            )
-            verdict = await gate.aevaluate(state, save_on_fail=False)
-            p = verdict.probability if verdict.probability is not None else (1.0 if verdict.passed else 0.0)
-            nouls[q_id] = NoulAnswer(probability=round(p, 4))
+            gate = self._make_gate("binary", self._extract_statement(questions[q_id]))
+            nouls[q_id] = self._to_noul_answer(await gate.aevaluate(state, save_on_fail=False))
 
-        ans_kwargs: dict[str, Any] = {"nouls": nouls}
-        if choices:
-            ans_kwargs["choices"] = choices
-        if scores:
-            ans_kwargs["scores"] = scores
-        try:
-            return SystemOneAnswers(**ans_kwargs), 0.0001
-        except TypeError:
-            return SystemOneAnswers(nouls=nouls), 0.0001
+        return self._pack_answers(nouls, choices, scores)
 
 
 def _extract_test_case_candidate(test_case: Any) -> Any:
@@ -463,11 +408,37 @@ class LogitGateMetric(BaseMetric):
             preset=preset,
             save_on_fail=False,
         )
+        self._owns_backend: bool = self.gate._owns_backend
+        self._closed: bool = False
         self.threshold: float | None = self.gate.pass_threshold
         self.async_mode = async_mode
         self.score: float | None = None
         self.reason: str | None = None
         self.success: bool | None = None
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.gate.close()
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        await self.gate.aclose()
+
+    def __enter__(self) -> LogitGateMetric:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    async def __aenter__(self) -> LogitGateMetric:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.aclose()
 
     @property
     def __name__(self) -> str:
@@ -495,3 +466,22 @@ class LogitGateMetric(BaseMetric):
         if self.threshold is None or self.score is None:
             return False
         return self.score >= self.threshold
+
+
+__all__ = [
+    "_DEEPEVAL_AVAILABLE",
+    "_ESTIMATED_LOGIT_COST_USD",
+    "BaseMetric",
+    "ChoiceAnswer",
+    "ChoiceQuestion",
+    "DeepEvalBaseSystemOneModel",
+    "LLMTestCase",
+    "LogitGateMetric",
+    "LogitGateSystemOneModel",
+    "NoulAnswer",
+    "NoulQuestion",
+    "ScoreAnswer",
+    "ScoreQuestion",
+    "SystemOneAnswers",
+    "SystemOneQuestion",
+]

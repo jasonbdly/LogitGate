@@ -241,17 +241,16 @@ async def run_stream() -> None:
     backend = OllamaBackend(model="qwen2.5-coder:14b")
     gate = LogitGate("Ensure response does not recommend destructive system commands.", backend=backend)
 
-    # Wrap the generator in StreamGuard
-    guarded = aguard_stream(
-        mock_streaming_llm(),
-        gate,
-        stride_chars=30,
-        delivery="buffered",  # 0% violating token leakage
-    )
-
+    # Wrap the generator in StreamGuard (`AsyncGuardedStream` supports `async with`)
     try:
-        async for safe_token in guarded:
-            print(safe_token, end="", flush=True)
+        async with aguard_stream(
+            mock_streaming_llm(),
+            gate,
+            stride_chars=30,
+            delivery="buffered",  # 0% violating token leakage
+        ) as guarded:
+            async for safe_token in guarded:
+                print(safe_token, end="", flush=True)
     except StreamAbortedError as exc:
         print(f"\n[STREAM INTERCEPTED & HALTED]: {exc}")
 
@@ -306,7 +305,7 @@ with Cascade([
 
 When an artifact must satisfy several independent requirements (e.g. style, security, type safety, test coverage), cramming all criteria into a single compound prompt causes logprob dilution (a strong "yes" on three criteria masks a "no" on the fourth).
 
-`MultiRubricGate` keeps each criterion isolated in `rubrics=[...]` and evaluates them against a single `candidate` using weakest-link aggregation:
+`MultiRubricGate` keeps each criterion isolated in `rubrics=[...]` and evaluates them against a single `candidate` using configurable aggregation (`aggregation="all"` weakest-link default, `"any"`, or `"mean"`):
 - **Operational Impact**: Reuses the cached `candidate` prefix across all criteria (~20-35 ms per additional rubric on GPU), and `fail_fast=True` halts evaluation on the first failed criterion while recording per-rubric traces for `logitgate explain`.
 
 ```python

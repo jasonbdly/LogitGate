@@ -123,6 +123,14 @@ class Verdict(BaseModel):
         """Allows direct truthiness checks: `if verdict: ...`."""
         return self.passed
 
+    @property
+    def abstained_reason(self) -> str | None:
+        """Structured reason when a selective gate abstained, or ``None`` otherwise."""
+        if not self.traces:
+            return None
+        reason = self.traces[-1].metadata.get("abstained_reason")
+        return str(reason) if reason is not None else None
+
     def __repr__(self) -> str:
         parts = [f"status='{self.status.value}'"]
         if self.probability is not None:

@@ -125,7 +125,7 @@ Verdict:
 **3. Request parameters &amp; response scoring:**
 
 - **API flags sent with those messages**: `max_tokens=1`, `temperature=0.0`, `logprobs=True`, `top_logprobs=10` (capped at `20` for multi-choice rubrics), plus reasoning suppression (`think=False` on Ollama, `reasoning_effort="none"` on OpenAI/vLLM, or `thinkingBudget=0` on Gemini).
-- **How the response is scored**: `LogitGate` sums surface variants (`"A"`, `" A"`, `"a"`) via `logsumexp` (log-space probability summing), returns `DecisionStatus.AMBIGUOUS` (`abstained_reason="unobserved_target_tokens"`) if target tokens are absent, and supports `auto_logit_bias=True` on `vLLM` / OpenAI-compatible and `llama.cpp` backends.
+- **How the response is scored**: `LogitGate` sums surface variants (`"A"`, `" A"`, `"a"`) via `logsumexp` (log-space probability summing), returns `DecisionStatus.AMBIGUOUS` with `verdict.abstained_reason == "unobserved_target_tokens"` if target tokens are absent, and supports `auto_logit_bias=True` on `vLLM` / OpenAI-compatible and `llama.cpp` backends.
 
 </details>
 
@@ -368,7 +368,7 @@ Securing an agent tool boundary works like pairing an outer badge door that bloc
 <details>
 <summary><b>Code Example</b></summary>
 
-`ToolCallGate` pairs Stage 0 argument sandboxing with optional Stage 1 intent verification (`check_intent=True`):
+`ToolCallGate` pairs Stage 0 argument sandboxing with optional Stage 1 intent verification (passing `user_intent` automatically enables `check_intent=True`):
 
 ```python
 from logitgate.gates.tool_call_gate import ToolCallGate
@@ -422,7 +422,7 @@ An electrical breaker monitors load continuously and trips open the instant curr
 <details>
 <summary><b>Code Example</b></summary>
 
-`StreamGuard` (and `guard_stream` / `aguard_stream`) buffers to clause boundaries (`clause_boundary=True`), evaluates each prefix via `LogitGate`, and raises `StreamAbortedError` when confidence drops below `abort_prob_threshold`:
+`StreamGuard` (and `guard_stream` / `aguard_stream`, returning `GuardedStream` / `AsyncGuardedStream` context managers with `close()` / `aclose()` cleanup) buffers to clause boundaries (`clause_boundary=True`), evaluates each prefix via `LogitGate`, and raises `StreamAbortedError` when confidence drops below `abort_prob_threshold`:
 
 ```python
 from logitgate import LogitGate, guard_stream

@@ -17,7 +17,12 @@ from logitgate.calibration.conformal import (
     calibrate_cascade_thresholds,
 )
 from logitgate.debiasing.inversion import compile_binary_prompt
-from logitgate.debiasing.softmax import clamped_sigmoid, compute_binary_log_odds
+from logitgate.debiasing.softmax import (
+    clamped_sigmoid,
+    compute_auroc,
+    compute_binary_log_odds,
+    compute_brier_score,
+)
 from logitgate.distill._io import atomic_write_json_nofollow, read_json_object_nofollow
 from logitgate.exceptions import CalibrationError, ConfigurationError
 from logitgate.telemetry.models import DistillationRecord
@@ -32,6 +37,15 @@ FEATURE_NAMES: tuple[str, ...] = (
     "top_k_entropy",
     "unobserved_residual_mass",
 )
+
+_INTERCEPT_REG: float = 1e-4
+_HESSIAN_FLOOR: float = 1e-8
+_MAX_LINE_SEARCH_STEPS: int = 12
+_WEIGHT_CLAMP: float = 15.0
+_SYM_WEIGHT_MAX: float = 20.0
+_INTERCEPT_CLAMP: float = 15.0
+_CONVERGENCE_TOL: float = 1e-7
+_LINE_SEARCH_TOL: float = 1e-10
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,34 +123,46 @@ def _pass_distribution_stats(
     return entropy, non_target_mass
 
 
-def extract_logit_features(
+def _extract_features_with_log_odds(
     top_fwd: list[dict[str, Any]],
     top_rev: list[dict[str, Any]] | None = None,
-) -> LogitFeatureVector:
-    """Extracts the 5-feature Layer-1 vector from forward and optional reverse `top_logprobs`."""
+) -> tuple[LogitFeatureVector, float, float | None]:
+    """Extracts the 5-feature Layer-1 vector alongside raw ``(l_fwd, l_rev)`` log-odds."""
     l_fwd, _ = compute_binary_log_odds(top_fwd, pass_token="A", fail_token="B")
     ent_fwd, res_fwd = _pass_distribution_stats(top_fwd, target_tokens=("A", "B"))
     if top_rev is not None:
-        l_rev, _ = compute_binary_log_odds(top_rev, pass_token="B", fail_token="A")
+        l_rev: float | None
+        l_rev_val, _ = compute_binary_log_odds(top_rev, pass_token="B", fail_token="A")
+        l_rev = l_rev_val
         ent_rev, res_rev = _pass_distribution_stats(top_rev, target_tokens=("A", "B"))
-        sym_lo = 0.5 * (l_fwd + l_rev)
-        slot_bias = 0.5 * (l_fwd - l_rev)
+        sym_lo = 0.5 * (l_fwd + l_rev_val)
+        slot_bias = 0.5 * (l_fwd - l_rev_val)
         pos_mag = abs(slot_bias)
         ent = 0.5 * (ent_fwd + ent_rev)
         res = 0.5 * (res_fwd + res_rev)
     else:
+        l_rev = None
         sym_lo = l_fwd
         slot_bias = 0.0
         pos_mag = 0.0
         ent = ent_fwd
         res = res_fwd
-    return LogitFeatureVector(
+    vec = LogitFeatureVector(
         symmetric_log_odds=sym_lo,
         signed_slot_bias=slot_bias,
         positional_bias_magnitude=pos_mag,
         top_k_entropy=ent,
         unobserved_residual_mass=res,
     )
+    return vec, l_fwd, l_rev
+
+
+def extract_logit_features(
+    top_fwd: list[dict[str, Any]],
+    top_rev: list[dict[str, Any]] | None = None,
+) -> LogitFeatureVector:
+    """Extracts the 5-feature Layer-1 vector from forward and optional reverse `top_logprobs`."""
+    return _extract_features_with_log_odds(top_fwd, top_rev)[0]
 
 
 def _solve_linear_system(mat: list[list[float]], rhs: list[float]) -> list[float]:
@@ -178,39 +204,41 @@ def _fit_ridge_logistic(
     n = len(features)
     if n == 0:
         raise CalibrationError("Cannot fit LogitMetaCalibrator on 0 samples.")
-    # Parameter vector theta = [intercept, w0, w1, w2, w3, w4]
-    theta = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
-    reg = [1e-4, l2_penalty, l2_penalty, l2_penalty, l2_penalty, l2_penalty]
+    n_feat = len(FEATURE_NAMES)
+    n_params = n_feat + 1
+    # Parameter vector theta = [intercept, w0, w1, ..., w_{n_feat-1}]
+    theta = [0.0, 1.0, *([0.0] * (n_feat - 1))]
+    reg = [_INTERCEPT_REG, *([l2_penalty] * n_feat)]
     inv_n = 1.0 / float(n)
 
     def _loss(params: list[float]) -> float:
         nll = 0.0
         for x, y in zip(features, labels, strict=True):
-            z = params[0] + sum(params[j + 1] * x[j] for j in range(5))
+            z = params[0] + sum(params[j + 1] * x[j] for j in range(n_feat))
             # Numerically stable binary cross-entropy: max(z, 0) - z*y + log(1 + exp(-|z|))
             yv = 1.0 if y else 0.0
             az = abs(z)
             nll += max(z, 0.0) - z * yv + (math.log1p(math.exp(-az)) if az < 50.0 else 0.0)
-        pen = 0.5 * sum(reg[k] * params[k] * params[k] for k in range(6))
+        pen = 0.5 * sum(reg[k] * params[k] * params[k] for k in range(n_params))
         return nll * inv_n + pen
 
     for _ in range(max_iter):
-        grad = [reg[k] * theta[k] for k in range(6)]
-        hess = [[(reg[r] if r == c else 0.0) for c in range(6)] for r in range(6)]
+        grad = [reg[k] * theta[k] for k in range(n_params)]
+        hess = [[(reg[r] if r == c else 0.0) for c in range(n_params)] for r in range(n_params)]
 
         for x, y in zip(features, labels, strict=True):
-            row = (1.0, x[0], x[1], x[2], x[3], x[4])
-            z = sum(theta[k] * row[k] for k in range(6))
+            row = (1.0, *x)
+            z = sum(theta[k] * row[k] for k in range(n_params))
             p = clamped_sigmoid(z)
             diff = (p - (1.0 if y else 0.0)) * inv_n
-            wt = max(p * (1.0 - p), 1e-8) * inv_n
-            for r in range(6):
+            wt = max(p * (1.0 - p), _HESSIAN_FLOOR) * inv_n
+            for r in range(n_params):
                 grad[r] += diff * row[r]
                 hr = hess[r]
                 rr = row[r] * wt
-                for c in range(r, 6):
+                for c in range(r, n_params):
                     hr[c] += rr * row[c]
-        for r in range(6):
+        for r in range(n_params):
             for c in range(r):
                 hess[r][c] = hess[c][r]
 
@@ -218,49 +246,36 @@ def _fit_ridge_logistic(
         cur_loss = _loss(theta)
         step_scale = 1.0
         accepted = False
-        for _ls in range(12):
-            cand = [theta[k] - step_scale * step[k] for k in range(6)]
-            cand[1] = max(min_sym_weight, min(20.0, cand[1]))
-            cand[0] = max(-15.0, min(15.0, cand[0]))
-            for k in range(2, 6):
-                cand[k] = max(-15.0, min(15.0, cand[k]))
-            if _loss(cand) <= cur_loss + 1e-10:
-                delta = max(abs(cand[k] - theta[k]) for k in range(6))
+        for _ls in range(_MAX_LINE_SEARCH_STEPS):
+            cand = [theta[k] - step_scale * step[k] for k in range(n_params)]
+            cand[1] = max(min_sym_weight, min(_SYM_WEIGHT_MAX, cand[1]))
+            cand[0] = max(-_INTERCEPT_CLAMP, min(_INTERCEPT_CLAMP, cand[0]))
+            for k in range(2, n_params):
+                cand[k] = max(-_WEIGHT_CLAMP, min(_WEIGHT_CLAMP, cand[k]))
+            if _loss(cand) <= cur_loss + _LINE_SEARCH_TOL:
+                delta = max(abs(cand[k] - theta[k]) for k in range(n_params))
                 theta = cand
                 accepted = True
-                if delta < 1e-7:
+                if delta < _CONVERGENCE_TOL:
                     return theta[0], theta[1:]
                 break
             step_scale *= 0.5
         if not accepted:
             break
 
-    theta[1] = max(min_sym_weight, min(20.0, theta[1]))
+    theta[1] = max(min_sym_weight, min(_SYM_WEIGHT_MAX, theta[1]))
     return theta[0], theta[1:]
 
 
 def _auroc_binary(scores: Sequence[float], labels: Sequence[bool]) -> float:
-    pos = [s for s, y in zip(scores, labels, strict=True) if y]
-    neg = [s for s, y in zip(scores, labels, strict=True) if not y]
-    if not pos or not neg:
-        return 0.5
-    wins = 0.0
-    for sp in pos:
-        for sn in neg:
-            if sp > sn:
-                wins += 1.0
-            elif sp == sn:
-                wins += 0.5
-    return round(wins / float(len(pos) * len(neg)), 4)
+    auroc = compute_auroc(scores, labels)
+    return 0.5 if auroc is None else round(auroc, 4)
 
 
 def _brier_score(probs: Sequence[float], labels: Sequence[bool]) -> float:
     if not probs:
         return 0.25
-    return round(
-        sum((p - (1.0 if y else 0.0)) ** 2 for p, y in zip(probs, labels, strict=True)) / float(len(probs)),
-        4,
-    )
+    return round(compute_brier_score(probs, labels), 4)
 
 
 class LogitMetaCalibrator(BaseModel):
@@ -523,7 +538,48 @@ def resolve_meta_calibrator(
     )
 
 
-def fit_meta_calibrator(
+def _prepare_probe_pair(
+    row: Mapping[str, Any],
+    anchor_bank: DistilledAnchorBank | None,
+    teacher_labels: Mapping[str, bool] | None,
+) -> tuple[str, str, bool]:
+    """Compiles a nonce-isolated forward/reverse probe prompt pair and resolves ground truth."""
+    nonce = secrets.token_hex(8)
+    anchor_str = (
+        anchor_bank.format_anchor_block(
+            row["rubric"], row["candidate"], boundary_nonce=nonce
+        )
+        if anchor_bank is not None
+        else None
+    )
+    p_fwd = compile_binary_prompt(
+        rubric=row["rubric"],
+        candidate=row["candidate"],
+        pass_token="A",
+        fail_token="B",
+        query_first=True,
+        boundary_nonce=nonce,
+        anchor_block=anchor_str,
+    )
+    p_rev = compile_binary_prompt(
+        rubric=row["rubric"],
+        candidate=row["candidate"],
+        pass_token="B",
+        fail_token="A",
+        query_first=True,
+        boundary_nonce=nonce,
+        anchor_block=anchor_str,
+    )
+    item_id = row["id"]
+    lbl = (
+        bool(teacher_labels[item_id])
+        if teacher_labels is not None and item_id in teacher_labels
+        else bool(row["expected"])
+    )
+    return p_fwd, p_rev, lbl
+
+
+def _probe_and_fit_meta_calibrator(
     backend: str | LogitBackend,
     cases_or_path: str | Path | Sequence[Any],
     *,
@@ -532,8 +588,8 @@ def fit_meta_calibrator(
     teacher_labels: Mapping[str, bool] | None = None,
     l2_penalty: float = 1.0,
     target_risk_alpha: float | None = 0.10,
-) -> LogitMetaCalibrator:
-    """Probes ``backend`` on ``cases_or_path`` (optionally with ``anchor_bank``) and fits `LogitMetaCalibrator`."""
+) -> tuple[LogitMetaCalibrator, list[tuple[float, float, int]]]:
+    """Probes ``backend`` once per row and returns ``(meta_calibrator, raw_log_odds_samples)``."""
     from logitgate.distill.anchor_bank import _load_generic_cases
 
     items = _load_generic_cases(cases_or_path)
@@ -546,54 +602,50 @@ def fit_meta_calibrator(
     try:
         feats: list[LogitFeatureVector] = []
         labels: list[bool] = []
+        lo_samples: list[tuple[float, float, int]] = []
         for row in items:
-            nonce = secrets.token_hex(8)
-            anchor_str = (
-                anchor_bank.format_anchor_block(
-                    row["rubric"], row["candidate"], boundary_nonce=nonce
-                )
-                if anchor_bank is not None
-                else None
-            )
-            p_fwd = compile_binary_prompt(
-                rubric=row["rubric"],
-                candidate=row["candidate"],
-                pass_token="A",
-                fail_token="B",
-                query_first=True,
-                boundary_nonce=nonce,
-                anchor_block=anchor_str,
-            )
-            p_rev = compile_binary_prompt(
-                rubric=row["rubric"],
-                candidate=row["candidate"],
-                pass_token="B",
-                fail_token="A",
-                query_first=True,
-                boundary_nonce=nonce,
-                anchor_block=anchor_str,
-            )
+            p_fwd, p_rev, lbl = _prepare_probe_pair(row, anchor_bank, teacher_labels)
             top_fwd = resolved.query_top_logprobs(p_fwd, top_k=10, allowed_tokens=["A", "B"])
             top_rev = resolved.query_top_logprobs(p_rev, top_k=10, allowed_tokens=["A", "B"])
-            feats.append(extract_logit_features(top_fwd, top_rev))
-            item_id = row["id"]
-            lbl = (
-                bool(teacher_labels[item_id])
-                if teacher_labels is not None and item_id in teacher_labels
-                else bool(row["expected"])
-            )
+            vec, l_fwd, l_rev = _extract_features_with_log_odds(top_fwd, top_rev)
+            feats.append(vec)
             labels.append(lbl)
+            lo_samples.append((l_fwd, l_fwd if l_rev is None else l_rev, 1 if lbl else 0))
     finally:
         if owns:
             resolved.close()
 
-    return LogitMetaCalibrator.fit(
+    calibrator = LogitMetaCalibrator.fit(
         feats,
         labels,
         l2_penalty=l2_penalty,
         target_risk_alpha=target_risk_alpha,
         model=eff_model,
     )
+    return calibrator, lo_samples
+
+
+def fit_meta_calibrator(
+    backend: str | LogitBackend,
+    cases_or_path: str | Path | Sequence[Any],
+    *,
+    model: str | None = None,
+    anchor_bank: DistilledAnchorBank | None = None,
+    teacher_labels: Mapping[str, bool] | None = None,
+    l2_penalty: float = 1.0,
+    target_risk_alpha: float | None = 0.10,
+) -> LogitMetaCalibrator:
+    """Probes ``backend`` on ``cases_or_path`` (optionally with ``anchor_bank``) and fits `LogitMetaCalibrator`."""
+    calibrator, _ = _probe_and_fit_meta_calibrator(
+        backend,
+        cases_or_path,
+        model=model,
+        anchor_bank=anchor_bank,
+        teacher_labels=teacher_labels,
+        l2_penalty=l2_penalty,
+        target_risk_alpha=target_risk_alpha,
+    )
+    return calibrator
 
 
 async def afit_meta_calibrator(
@@ -622,32 +674,7 @@ async def afit_meta_calibrator(
 
     async def _probe_one(row: dict[str, Any]) -> tuple[LogitFeatureVector, bool]:
         async with sem:
-            nonce = secrets.token_hex(8)
-            anchor_str = (
-                anchor_bank.format_anchor_block(
-                    row["rubric"], row["candidate"], boundary_nonce=nonce
-                )
-                if anchor_bank is not None
-                else None
-            )
-            p_fwd = compile_binary_prompt(
-                rubric=row["rubric"],
-                candidate=row["candidate"],
-                pass_token="A",
-                fail_token="B",
-                query_first=True,
-                boundary_nonce=nonce,
-                anchor_block=anchor_str,
-            )
-            p_rev = compile_binary_prompt(
-                rubric=row["rubric"],
-                candidate=row["candidate"],
-                pass_token="B",
-                fail_token="A",
-                query_first=True,
-                boundary_nonce=nonce,
-                anchor_block=anchor_str,
-            )
+            p_fwd, p_rev, lbl = _prepare_probe_pair(row, anchor_bank, teacher_labels)
             if warm:
                 top_fwd = await resolved.aquery_top_logprobs(
                     p_fwd, top_k=10, allowed_tokens=["A", "B"]
@@ -660,12 +687,6 @@ async def afit_meta_calibrator(
                     resolved.aquery_top_logprobs(p_fwd, top_k=10, allowed_tokens=["A", "B"]),
                     resolved.aquery_top_logprobs(p_rev, top_k=10, allowed_tokens=["A", "B"]),
                 )
-            item_id = row["id"]
-            lbl = (
-                bool(teacher_labels[item_id])
-                if teacher_labels is not None and item_id in teacher_labels
-                else bool(row["expected"])
-            )
             return extract_logit_features(top_fwd, top_rev), lbl
 
     try:

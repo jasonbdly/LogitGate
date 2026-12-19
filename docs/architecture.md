@@ -86,7 +86,7 @@ A common systems question is what happens if a chat-tuned model attempts to emit
 1. **Terminal `Verdict:` Anchoring & BPE Marginalization**: Ending the user message with `Respond with a single character (A or B).\nVerdict:` alongside the system constraint concentrates **97.7% to 99.999%** of Token-1 probability mass onto `"A"` / `"B"` surface variants across instruction-tuned `1B-32B` models (`llama3.2`, `qwen2.5`, `gemma4`, `deepseek-r1`). Leading-space and case variants (`"A"`, `" A"`, `"a"`) are summed in log-space via `logsumexp`.
 2. **Explicit Reasoning-Token Suppression**: Reasoning models (`DeepSeek-R1`, `Qwen3`, `Gemini 2.5`, `Gemma 4`) otherwise place ~100% mass on `<think>` at Token 1. Backends disable thinking (`think=False`, `reasoning_effort="none"`, `thinkingBudget=0`) and detect `_is_thinking_prefill_trap()` to retry with chat-template suppression if needed.
 3. **Prelude-Invariant Conditional Log-Odds**: Because binary scoring uses $\ln P(A) - \ln P(B)$, any probability mass $P_{\text{prelude}}$ leaked onto neutral tokens (e.g., `2%` on `"The"`) scales $P(A)$ and $P(B)$ by the same $(1 - P_{\text{prelude}})$ factor, which cancels out in the log-ratio without distorting odds. (`LogitMetaCalibrator` also records `unobserved_residual_mass` = $1 - P(A) - P(B)$ as an explicit calibration feature.)
-4. **Deterministic Abstention (`unobserved_target_tokens`)**: If *neither* `A` nor `B` appears in `top_logprobs` on either pass (`has_any_target_token == False`), `LogitGate` never guesses from noise; it returns `DecisionStatus.AMBIGUOUS` (`abstained_reason="unobserved_target_tokens"`) so `Cascade` escalates to Layer 2.
+4. **Deterministic Abstention (`unobserved_target_tokens`)**: If *neither* `A` nor `B` appears in `top_logprobs` on either pass (`has_any_target_token == False`), `LogitGate` never guesses from noise; it returns `DecisionStatus.AMBIGUOUS` with `verdict.abstained_reason == "unobserved_target_tokens"` (exposed as a typed `@property` on `Verdict`) so `Cascade` escalates to Layer 2.
 5. **Hardware Logit Masking (`auto_logit_bias=True`)**: On `OpenAICompatBackend` (`vLLM`) and `LlamaCppBackend`, enabling `auto_logit_bias=True` resolves token IDs for `A`/`B` surface variants and applies `logit_bias = +100` prior to `top_logprobs` extraction.
 
 ### 3-Way Comparison: Generative CoT vs. Naive 1-Token Text vs. LogitGate
@@ -147,11 +147,11 @@ flowchart TD
    - **Latency**: ~36–45 ms (single-pass GPU), ~85–115 ms (2-pass debiased GPU), ~160–380 ms (CPU).
    - **Output Tokens**: **0 autoregressive Chain-of-Thought (CoT) tokens**. The backend requests exactly `max_tokens=1`.
    - **Mechanics**: Reads the model's raw first-token log-probabilities under greedy decoding:
-     - **Binary Pass/Fail (`LogitGate`)**: Executes forward ($A=\text{Pass}, B=\text{Fail}$) and reverse ($B=\text{Pass}, A=\text{Fail}$) passes in log-odds space to cancel pretraining token priors and positional bias.
-     - **Atomic Multi-Criteria (`MultiRubricGate`)**: Evaluates multiple orthogonal rubrics against a shared candidate context using weakest-link aggregation, reusing prompt KV-cache across all rubrics.
-     - **K-ary Categorical Routing (`ChoiceGate`)**: Normalizes probabilities across $K$ options using fixed-point-free derangement permutations, supporting margin-based escalation.
-     - **Continuous Scoring (`ScoreGate`)**: Computes probability-weighted expected scores ($\mathbb{E}[S] = \sum s \cdot P(s)$) over discrete anchors (1 to 5) with scale reversal debiasing.
-     - **Zero-Token Ranking (`RankGate`)**: Ranks candidate pools using pairwise symmetric swap cancellation, listwise slot derangement, or round-robin Hodge projections (least-squares pairwise ranking).
+     - **Binary Pass/Fail (`LogitGate`)**: Executes forward ($A=\text{Pass}, B=\text{Fail}$) and reverse ($B=\text{Pass}, A=\text{Fail}$) passes in log-odds space to cancel pretraining token priors and positional bias, sharing Layer-1 logit mechanics via `gates/_logit_common.py`.
+     - **Atomic Multi-Criteria (`MultiRubricGate`)**: Promoted core gate that evaluates multiple orthogonal rubrics against a shared candidate context with configurable `aggregation` (defaulting to `"all"` weakest-link aggregation), reusing prompt KV-cache across all rubrics.
+     - **K-ary Categorical Routing (`ChoiceGate`)**: Promoted core gate that normalizes probabilities across $K$ options using fixed-point-free derangement permutations, supporting `pass_choices=...` for pass/fail gating and margin-based escalation.
+     - **Continuous Scoring (`ScoreGate`)**: Computes probability-weighted expected scores ($\mathbb{E}[S] = \sum s \cdot P(s)$) over discrete anchors (1 to 5) with scale reversal debiasing and `pass_threshold` / `fail_threshold` cutoffs.
+     - **Zero-Token Ranking (`RankGate` / `BestOfNGate`)**: Ranks candidate pools using pairwise symmetric swap cancellation, listwise slot derangement, or round-robin Hodge projections (least-squares pairwise ranking), with full `context: str | Sequence[str] | None`, `query: str | None`, `on_unsupported_logprobs` / `sidecar_backend` / `sidecar_model` parity, and unified `RankResult = BestOfNResult`.
    - **Short-Circuiting Rules**:
      - **Fast-Path PASS**: Calibrated confidence $P \ge \text{pass\_threshold}$ (default: $0.85$) issues an immediate PASS, bypassing Layer 2.
      - **Decisive FAIL**: Calibrated confidence $P \le \text{fail\_threshold}$ (default: $0.20$) issues an immediate FAIL, short-circuiting Layer 2 when configured with `trigger="on_ambiguous_only"`.
@@ -197,6 +197,8 @@ classDiagram
     class LogitGate {
         +int layer_tier = 1
         +bool can_fast_path = True
+        +evaluate_rubrics(candidate, rubrics, **kwargs) list[Verdict]
+        +aevaluate_rubrics(candidate, rubrics, **kwargs) list[Verdict]
     }
     class JudgeGate {
         +int layer_tier = 2
@@ -222,8 +224,8 @@ classDiagram
 ### Hybrid Stage-0 / Stage-1 Routing in `ToolCallGate`
 
 `ToolCallGate` exhibits dynamic trait adaptation:
-- When verifying structural contracts (allowed tool names, parameter schemas, SSRF barriers, path traversal), it operates as **Layer 0** (`layer_tier = 0`, `can_fast_path = False`). Any violation fails immediately in <0.1 ms without LLM invocation.
-- When `check_intent=True` or `intent_rubric` is supplied, it transitions to **Layer 1** (`layer_tier = 1`, `can_fast_path = True`). It invokes an internal `LogitGate` to assess semantic intent alignment, permitting decisive intent passes to short-circuit downstream `JudgeGate` stages.
+- When verifying structural contracts (allowed tool names, parameter schemas, SSRF barriers, path traversal), it operates as **Layer 0** (`layer_tier = 0`, `can_fast_path = False`). Any violation (including malformed tool envelopes raising `ToolCallNormalizationError(LogitGateError)` during normalization) fails immediately in <0.1 ms without LLM invocation.
+- When `check_intent=True`, `intent_rubric`, or `user_intent` is supplied (providing `user_intent` automatically enables `check_intent=True`), it transitions to **Layer 1** (`layer_tier = 1`, `can_fast_path = True`). It invokes an internal `LogitGate` (enforcing strict `pass_threshold > fail_threshold` and supporting `sidecar_model` alongside `sidecar_backend`) to assess semantic intent alignment, permitting decisive intent passes to short-circuit downstream `JudgeGate` stages.
 
 ### Custom Gate Implementation Recipe
 
@@ -265,7 +267,7 @@ class CharacterBudgetGate(BaseGate):
         )
 ```
 
-The synchronous and asynchronous pipeline paths share one generator-based engine (`Cascade._pipeline`), ensuring identical routing behavior between `evaluate` and `aevaluate` by construction.
+The synchronous and asynchronous pipeline paths share one generator-based engine (`Cascade._pipeline`), ensuring identical routing behavior between `evaluate` and `aevaluate` by construction. `Cascade(*gates, *, name="Cascade")` accepts either variadic positional gates (`Cascade(g1, g2, g3)`) or a gate sequence (`Cascade([g1, g2, g3])`), validates keyword arguments strictly (rejecting unknown kwargs with `ConfigurationError`), and tracks `_owns_gates` so caller-supplied gates are never closed prematurely.
 
 ---
 
@@ -309,7 +311,7 @@ By keeping the rule, reference document, and candidate draft at the top and plac
 </blockquote>
 </details>
 
-### Candidate-Prefix Isolated Batching (`MultiRubricGate` & `evaluate_batch`)
+### Candidate-Prefix Isolated Batching (`MultiRubricGate` & `evaluate_rubrics`)
 
 When evaluating $K$ atomic rubrics against one candidate document:
 - `compile_batch_binary_prompt(..., query_first=False)` anchors `[REFERENCE CONTEXT]` -> `[USER QUERY]` -> `[CANDIDATE ARTIFACT]` as the shared root prefix across all $K$ rubrics and both debiasing passes (omitting `[REFERENCE CONTEXT]` and `[USER QUERY]` when unset so `[CANDIDATE ARTIFACT]` starts at Token 0).
@@ -351,26 +353,26 @@ sequenceDiagram
 ### Concurrency and Resilience Guarantees
 
 1. **Ownership-Tracked Resource Teardown (`_owns_*`)**:
-   - Every gate and `Cascade` tracks ownership flags (`_owns_backend`, `_owns_cache`, `_owns_sink`, `_owns_logit_gate`).
-   - When a gate is closed via `close()` or `aclose()`, it tears down only resources it created automatically. Caller-injected clients, caches, or telemetry sinks remain open and healthy for reuse across the application.
-   - All gates implement Python's `with` and `async with` context manager protocols for deterministic resource reclamation.
+   - Every gate and `Cascade` tracks ownership flags (`_owns_backend`, `_owns_cache`, `_owns_sink`, `_owns_logit_gate`, `_owns_gates`).
+   - When a gate or `Cascade` is closed via `close()` or `aclose()`, it tears down only resources it created automatically. Caller-injected gates, clients, caches, or telemetry sinks remain open and healthy for reuse across the application.
+   - All gates, `Cascade`, `StreamGuard` (`close()` / `aclose()`), and the `GuardedStream` / `AsyncGuardedStream` stream wrappers implement Python's `with` and `async with` context manager protocols for deterministic resource reclamation.
 
-2. **Per-Model Singleflight BYO Calibration Locks (`calibration/lifecycle.py`)**:
-   - Production CI runners often deploy unseen Bring-Your-Own (BYO) model checkpoints. Without explicit calibration, the first evaluation performs lazy micro-calibration probes (~16 calls).
+2. **Per-Model Singleflight BYO Calibration Locks (`calibration/lifecycle.py` & `calibration/temperature.py`)**:
+   - Production CI runners often deploy unseen Bring-Your-Own (BYO) model checkpoints. Without explicit calibration, the first evaluation performs lazy micro-calibration probes (~16 calls), with temperature fitting, built-in probes, and cache I/O cleanly modularized in `calibration/temperature.py` (separate from `debiasing/permutation.py`) and shared parameter validation in `logitgate/_validation.py`.
    - If 10 worker threads simultaneously evaluate artifacts against an uncalibrated model, LogitGate uses per-model singleflight locks (`_SYNC_CAL_LOCKS` and event-loop-scoped `_ASYNC_CAL_LOCKS` stored in a `WeakKeyDictionary`).
    - The first thread executes the calibration probes; all other concurrent threads wait for the lock and immediately load the resulting `CalibrationProfile` with zero redundant calls.
 
-3. **Bounded Async Fan-Out (`aevaluate_batch` & `warm_prefix`)**:
-   - Batch operations (`evaluate_batch`, `aevaluate_batch`) accept `on_error: BatchErrorPolicy = "raise" | "abstain" | "fail"`.
-   - **Candidate batching** (`aevaluate_batch(candidates=..., max_concurrency=8)`): Fans out candidate evaluations `0..N-1` concurrently via `asyncio.gather`, bounded by `asyncio.Semaphore(max_concurrency)`.
-   - **Multi-rubric batching** (`LogitGate.aevaluate_batch(candidate, rubrics)` / `MultiRubricGate`): Evaluates rubric `0` first to populate the shared `[REFERENCE CONTEXT] + [USER QUERY] + [CANDIDATE ARTIFACT]` prefix in the server's KV-cache before fanning out rubrics `1..K-1` under the concurrency semaphore (or stepping sequentially when `fail_fast=True`).
+3. **Bounded Async Fan-Out (`aevaluate_batch`, `aevaluate_rubrics`, & `warm_prefix`)**:
+   - Batch operations (`evaluate_batch`, `aevaluate_batch`, `evaluate_rubrics`, `aevaluate_rubrics`) accept `on_error: BatchErrorPolicy = "raise" | "abstain" | "fail"`.
+   - **Candidate batching** (`evaluate_batch(candidates)` / `aevaluate_batch(candidates, max_concurrency=8)`): Preserves `BaseGate`'s Liskov contract across all gates (including `LogitGate`), fanning out candidate evaluations `0..N-1` concurrently via `asyncio.gather`, bounded by `asyncio.Semaphore(max_concurrency)`.
+   - **Multi-rubric batching** (`LogitGate.evaluate_rubrics(candidate, rubrics)` / `LogitGate.aevaluate_rubrics(candidate, rubrics)` / `MultiRubricGate`): Evaluates rubric `0` first to populate the shared `[REFERENCE CONTEXT] + [USER QUERY] + [CANDIDATE ARTIFACT]` prefix in the server's KV-cache before fanning out rubrics `1..K-1` under the concurrency semaphore (or stepping sequentially when `fail_fast=True`).
    - Within a single symmetric evaluation, `warm_prefix` serializes Pass 1 before Pass 2 on local single-node backends so Pass 2 reuses Pass 1's cached prefix rather than running two cold prefills concurrently.
    - Per-item `Exception` isolation catches evaluation errors without crashing the batch, while never swallowing `BaseException` subclasses (`asyncio.CancelledError`, `KeyboardInterrupt`).
 
 4. **Async HTTP Client Lifecycle & Transient Retry (`_HTTPClientMixin`)**:
-   - `OllamaBackend`, `OpenAICompatBackend`, `GeminiBackend`, and `LlamaCppBackend` all inherit from `_HTTPClientMixin` for `httpx` client pooling and event-loop tracking.
+   - `OllamaBackend`, `OpenAICompatBackend`, `GeminiBackend`, and `LlamaCppBackend` all inherit from `_HTTPClientMixin` for `httpx` client pooling, event-loop tracking, and transient HTTP retry (`_post_with_retry()` / `_apost_with_retry()`).
    - Auto-created `httpx.AsyncClient` instances track the running event loop (`_async_client_loop`) and recreate cleanly when called across sequential `asyncio.run()` invocations.
-   - `OllamaBackend`, `OpenAICompatBackend`, and `GeminiBackend` perform transient HTTP retries (`max_retries`, `retry_backoff_base`, `retry_max_wait`) on `{408, 429, 502, 503, 504}` and transport disconnections with bounded exponential backoff, jitter, and strict honoring of the `Retry-After` header, while failing immediately on permanent client errors (`400`, `401`, `403`, `404`). `LlamaCppBackend` inherits `_HTTPClientMixin` for client pooling and event-loop tracking only (no HTTP retry loop).
+   - All four HTTP backends (`OllamaBackend`, `OpenAICompatBackend`, `GeminiBackend`, and `LlamaCppBackend`) perform transient HTTP retries (`max_retries`, `retry_backoff_base`, `retry_max_wait`) on `{408, 429, 502, 503, 504}` and transport disconnections with bounded exponential backoff, jitter, and strict honoring of the `Retry-After` header, while failing immediately on permanent client errors (`400`, `401`, `403`, `404`).
 
 5. **In-Process Backend Thread Safety**:
    - Forward and reverse debiasing passes run concurrently via `asyncio.gather`.
@@ -384,8 +386,7 @@ Certain modern frontier models (Anthropic Claude 3.5 Sonnet, OpenAI `o3-mini`, r
 
 ### The `on_unsupported_logprobs` Policy
 
-All Layer-1 gates (`LogitGate`, `ChoiceGate`, `ScoreGate`, `MultiRubricGate`, `ToolCallGate`, `Cascade`) accept the parameter:
-`on_unsupported_logprobs: Literal["raise", "escalate", "sidecar"] = "raise"`
+All Layer-1 gates (`LogitGate`, `ChoiceGate`, `ScoreGate`, `MultiRubricGate`, `RankGate`, `BestOfNGate`, `ToolCallGate`, `Cascade`) accept `on_unsupported_logprobs: Literal["raise", "escalate", "sidecar"] = "raise"` alongside `sidecar_backend` and `sidecar_model`:
 
 ```mermaid
 flowchart TD
@@ -446,7 +447,7 @@ flowchart TD
 
 ### Safety and Security Invariants
 
-- **Secret-Free Canonical Fingerprinting (`lgcache:v1:<sha256>`)**: Cache keys hash the gate class, routing traits, rubric, context, query, calibrated temperature, thresholds, backend protocol, model name, and candidate payload. API keys, authorization headers, and timestamps are stripped before hashing.
+- **Secret-Free Canonical Fingerprinting (`cache_keys.py`, `lgcache:v1:<sha256>`)**: Cache keys computed in `logitgate/cache_keys.py` hash the gate class, routing traits, rubric, context, query, calibrated temperature, thresholds, backend protocol, model name, and candidate payload. API keys, authorization headers, and timestamps are stripped before hashing.
 - **No Transient Ambiguity Caching (`cache_ambiguous=False`)**: Verdicts with `status=DecisionStatus.AMBIGUOUS` are never cached. If a model was uncertain or an input requires escalation, downstream gates must always have the opportunity to re-evaluate.
 - **Preservation of Normalized Artifacts (`_normalized_out`)**: When `ASTGate(normalize=True)` strips markdown fences or `BestOfNGate` selects a winner, the normalized artifact is stored alongside the cached verdict so subsequent cascade stages receive the exact transformed artifact.
 - **Replay Bypass**: `VerdictSnapshot.replay()` and benchmark warmups automatically pass `_bypass_cache=True` to guarantee that offline debugging replays always execute fresh inference.
@@ -469,7 +470,7 @@ flowchart TD
 
 - **Zero-Allocation Fast Path**: When no telemetry sink is attached, LogitGate returns immediately without allocating a `TelemetryRecord` object.
 - **OpenTelemetry Integration (`OtelSpanSink`)**: Lazily bridges into `opentelemetry-api` when installed (`pip install 'logitgate[otel]'`). Emits standardized OpenTelemetry attributes (`gen_ai.system`, `gen_ai.request.model`, `logitgate.gate.*`, `logitgate.verdict.*`) and records per-layer executions as span events.
-- **Symlink-Hardened Rotation & PII Redaction**: Telemetry sinks open log files under `os.O_NOFOLLOW` checks to prevent symlink hijacking. Four privacy modes (`"full"`, `"redact_pii"`, `"hash_only"`, `"omit_candidate"`) sanitize candidate text before disk persistence in linear $O(N)$ time.
+- **Symlink-Hardened Rotation & PII Redaction (`logitgate/_io.py`)**: Shared filesystem helpers in `logitgate/_io.py` enforce `os.O_NOFOLLOW` checks and atomic writes across telemetry sinks, snapshots, calibration profiles, and deployment manifests to prevent symlink hijacking. Four privacy modes (`"full"`, `"redact_pii"`, `"hash_only"`, `"omit_candidate"`) sanitize candidate text before disk persistence in linear $O(N)$ time.
 
 ---
 

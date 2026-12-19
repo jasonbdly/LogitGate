@@ -11,6 +11,7 @@ from logitgate.backends.base import (
     LogitBackend,
     _HTTPClientMixin,
     _response_detail,
+    build_single_token_system_prompt,
     strip_reasoning_blocks,
     translate_transport_errors,
 )
@@ -72,11 +73,18 @@ class GeminiBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
     def __repr__(self) -> str:
         return f"GeminiBackend(model='{self.model}', base_url='{self.base_url}')"
 
+    def backend_spec(self) -> str:
+        clean = self.clean_model if self.model else "gemini-2.5-flash"
+        return f"gemini://{clean}"
+
     @property
     def clean_model(self) -> str:
         if self.model.startswith("models/"):
             return self.model[len("models/"):]
         return self.model
+
+    def _generate_content_url(self) -> str:
+        return f"{self.base_url.rstrip('/')}/models/{self.clean_model}:generateContent"
 
     @property
     def api_key(self) -> str | None:
@@ -114,14 +122,10 @@ class GeminiBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
         allowed_tokens: list[str] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        if allowed_tokens:
-            clean_tokens = [t.strip() for t in allowed_tokens if isinstance(t, str) and t.strip()]
-            tokens_hint = f" ({', '.join(clean_tokens)})" if clean_tokens else ""
-            clamped_k = max(1, min(20, max(top_k, 2 * len(clean_tokens))))
-        else:
-            clean_tokens = []
-            tokens_hint = ""
-            clamped_k = max(1, min(20, top_k))
+        system_prompt, effective_top_k, clean_tokens = build_single_token_system_prompt(
+            allowed_tokens, top_k, max_top_k=20
+        )
+        clamped_k = max(1, effective_top_k)
 
         contents = [{"role": "user", "parts": [{"text": prompt}]}]
         generation_config: dict[str, Any] = {
@@ -143,13 +147,7 @@ class GeminiBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
             "generationConfig": generation_config,
         }
         if clean_tokens:
-            payload["systemInstruction"] = {
-                "parts": [
-                    {
-                        "text": f"Respond with a single character only{tokens_hint}. Do not think or explain."
-                    }
-                ]
-            }
+            payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
 
         for k, v in kwargs.items():
             if k not in EXCLUDED_INTERNAL_KWARGS and k not in ("thinking_budget", "enable_thinking"):
@@ -190,7 +188,7 @@ class GeminiBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
                     payload[k] = v
         return payload
 
-    def _parse_logprobs_response(self, data: Any) -> list[dict[str, Any]]:
+    def _extract_first_candidate(self, data: Any) -> dict[str, Any]:
         if not isinstance(data, dict):
             raise BackendError(
                 f"{self.service_name} at {self.base_url} returned non-object JSON payload: {type(data).__name__}"
@@ -211,6 +209,10 @@ class GeminiBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
             raise BackendError(
                 f"{self.service_name} at {self.base_url} returned non-dict candidate: {type(first_cand).__name__}"
             )
+        return first_cand
+
+    def _parse_logprobs_response(self, data: Any) -> list[dict[str, Any]]:
+        first_cand = self._extract_first_candidate(data)
         logprobs_result = first_cand.get("logprobsResult")
         if logprobs_result is None or not isinstance(logprobs_result, dict):
             raise UnsupportedLogprobsError(
@@ -232,26 +234,7 @@ class GeminiBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
         ]
 
     def _extract_generate_response(self, data: Any) -> tuple[str, int]:
-        if not isinstance(data, dict):
-            raise BackendError(
-                f"{self.service_name} at {self.base_url} returned non-object JSON payload: {type(data).__name__}"
-            )
-        candidates = data.get("candidates")
-        if not candidates or not isinstance(candidates, list):
-            block_reason = ""
-            prompt_feedback = data.get("promptFeedback")
-            if isinstance(prompt_feedback, dict):
-                block_reason = str(prompt_feedback.get("blockReason") or "")
-            msg = f"{self.service_name} at {self.base_url} returned no candidates"
-            if block_reason:
-                msg = f"{msg} (blocked by safety: {block_reason})"
-            raise BackendError(msg)
-
-        first_cand = candidates[0]
-        if not isinstance(first_cand, dict):
-            raise BackendError(
-                f"{self.service_name} at {self.base_url} returned non-dict candidate: {type(first_cand).__name__}"
-            )
+        first_cand = self._extract_first_candidate(data)
         content = first_cand.get("content") or {}
         parts = content.get("parts") or []
         text_parts: list[str] = []
@@ -284,8 +267,7 @@ class GeminiBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
     ) -> list[dict[str, Any]]:
         headers = self._headers(is_async=False)
         payload = self.build_query_payload(prompt, top_k=top_k, allowed_tokens=allowed_tokens, **kwargs)
-        url = f"{self.base_url.rstrip('/')}/models/{self.clean_model}:generateContent"
-        resp = self._post_with_retry(url, json=payload, headers=headers)
+        resp = self._post_with_retry(self._generate_content_url(), json=payload, headers=headers)
         if resp.status_code == 400:
             detail = _response_detail(resp)
             detail_lower = detail.lower()
@@ -306,8 +288,7 @@ class GeminiBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
     ) -> list[dict[str, Any]]:
         headers = self._headers(is_async=True)
         payload = self.build_query_payload(prompt, top_k=top_k, allowed_tokens=allowed_tokens, **kwargs)
-        url = f"{self.base_url.rstrip('/')}/models/{self.clean_model}:generateContent"
-        resp = await self._apost_with_retry(url, json=payload, headers=headers)
+        resp = await self._apost_with_retry(self._generate_content_url(), json=payload, headers=headers)
         if resp.status_code == 400:
             detail = _response_detail(resp)
             detail_lower = detail.lower()
@@ -327,8 +308,7 @@ class GeminiBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
     ) -> tuple[str, int]:
         headers = self._headers(is_async=False)
         payload = self.build_generate_payload(prompt, max_tokens=max_tokens, **kwargs)
-        url = f"{self.base_url.rstrip('/')}/models/{self.clean_model}:generateContent"
-        resp = self._post_with_retry(url, json=payload, headers=headers)
+        resp = self._post_with_retry(self._generate_content_url(), json=payload, headers=headers)
         resp.raise_for_status()
         return self._extract_generate_response(resp.json())
 
@@ -341,7 +321,6 @@ class GeminiBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
     ) -> tuple[str, int]:
         headers = self._headers(is_async=True)
         payload = self.build_generate_payload(prompt, max_tokens=max_tokens, **kwargs)
-        url = f"{self.base_url.rstrip('/')}/models/{self.clean_model}:generateContent"
-        resp = await self._apost_with_retry(url, json=payload, headers=headers)
+        resp = await self._apost_with_retry(self._generate_content_url(), json=payload, headers=headers)
         resp.raise_for_status()
         return self._extract_generate_response(resp.json())

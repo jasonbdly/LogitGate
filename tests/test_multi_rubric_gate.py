@@ -281,3 +281,90 @@ def test_multi_rubric_gate_snapshot_and_replay(tmp_path: Any) -> None:
     assert replay_verdict.status == DecisionStatus.FAILED
     assert math.isclose(replay_verdict.probability or 0.0, 0.10, abs_tol=1e-3)
     assert len(replay_verdict.traces) == 2
+
+
+@pytest.mark.asyncio
+async def test_multi_rubric_gate_aggregation_modes_sync_and_async() -> None:
+    """Verifies aggregation='all', 'any', and 'mean' (including boundary ties) in sync & async."""
+    with pytest.raises(ConfigurationError, match="aggregation"):
+        MultiRubricGate(["R1", "R2"], backend=StubBackend(), aggregation="median")  # type: ignore[arg-type]
+
+    # 1. aggregation='any': passes if any rubric passes; prob = max
+    backend_any = RubricMockBackend({"R1": 0.10, "R2": 0.92})
+    gate_any = MultiRubricGate(
+        ["R1", "R2"],
+        backend=backend_any,
+        aggregation="any",
+        pass_threshold=0.85,
+        fail_threshold=0.20,
+    )
+    assert gate_any.replay_config()["aggregation"] == "any"
+    v_any_sync = gate_any.evaluate("cand")
+    v_any_async = await gate_any.aevaluate("cand")
+    for v in (v_any_sync, v_any_async):
+        assert v.status == DecisionStatus.PASSED
+        assert v.passed is True
+        assert math.isclose(v.probability or 0.0, 0.92, abs_tol=1e-3)
+
+    # aggregation='any' with AMBIGUOUS + FAILED -> AMBIGUOUS
+    gate_any_ambig = MultiRubricGate(
+        ["R1", "R2"],
+        backend=RubricMockBackend({"R1": 0.10, "R2": 0.55}),
+        aggregation="any",
+        pass_threshold=0.85,
+        fail_threshold=0.20,
+    )
+    v_amb = gate_any_ambig.evaluate("cand")
+    assert v_amb.status == DecisionStatus.AMBIGUOUS
+    assert v_amb.passed is False
+
+    # aggregation='any' with all FAILED -> FAILED
+    gate_any_fail = MultiRubricGate(
+        ["R1", "R2"],
+        backend=RubricMockBackend({"R1": 0.10, "R2": 0.15}),
+        aggregation="any",
+        pass_threshold=0.85,
+        fail_threshold=0.20,
+    )
+    assert gate_any_fail.evaluate("cand").status == DecisionStatus.FAILED
+
+    # 2. aggregation='mean': averages rubric probabilities against pass/fail thresholds
+    # Exact tie at pass_threshold (0.80 + 0.90) / 2 = 0.85
+    gate_mean_pass = MultiRubricGate(
+        ["R1", "R2"],
+        backend=RubricMockBackend({"R1": 0.80, "R2": 0.90}),
+        aggregation="mean",
+        pass_threshold=0.85,
+        fail_threshold=0.25,
+    )
+    assert gate_mean_pass.replay_config()["aggregation"] == "mean"
+    for v in (gate_mean_pass.evaluate("cand"), await gate_mean_pass.aevaluate("cand")):
+        assert v.status == DecisionStatus.PASSED
+        assert v.passed is True
+        assert math.isclose(v.probability or 0.0, 0.85, abs_tol=1e-3)
+
+    # Exact tie at fail_threshold (0.20 + 0.30) / 2 = 0.25
+    gate_mean_fail = MultiRubricGate(
+        ["R1", "R2"],
+        backend=RubricMockBackend({"R1": 0.20, "R2": 0.30}),
+        aggregation="mean",
+        pass_threshold=0.85,
+        fail_threshold=0.25,
+    )
+    for v in (gate_mean_fail.evaluate("cand"), await gate_mean_fail.aevaluate("cand")):
+        assert v.status == DecisionStatus.FAILED
+        assert v.passed is False
+        assert math.isclose(v.probability or 0.0, 0.25, abs_tol=1e-3)
+
+    # In between -> AMBIGUOUS
+    gate_mean_amb = MultiRubricGate(
+        ["R1", "R2"],
+        backend=RubricMockBackend({"R1": 0.40, "R2": 0.60}),
+        aggregation="mean",
+        pass_threshold=0.85,
+        fail_threshold=0.25,
+    )
+    for v in (gate_mean_amb.evaluate("cand"), await gate_mean_amb.aevaluate("cand")):
+        assert v.status == DecisionStatus.AMBIGUOUS
+        assert v.passed is False
+        assert math.isclose(v.probability or 0.0, 0.50, abs_tol=1e-3)

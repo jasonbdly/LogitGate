@@ -1641,8 +1641,10 @@ def test_adaptive_controller_min_band_gap_and_profile_branches() -> None:
 
     with ctrl_explicit._lock:
         ctrl_explicit._theta = -1.5
-        _, fail_t, pass_t, _, _, _ = ctrl_explicit._compute_state_unlocked()
-        assert math.isclose(pass_t - fail_t, 0.45, abs_tol=1e-4) or pass_t - fail_t >= 0.45
+        state = ctrl_explicit._compute_state_unlocked()
+        assert math.isclose(state.pass_threshold - state.fail_threshold, 0.45, abs_tol=1e-4) or (
+            state.pass_threshold - state.fail_threshold >= 0.45
+        )
 
     v_trace_raw = Verdict(
         passed=True,
@@ -2070,7 +2072,7 @@ async def test_rank_gate_async_deep_branches() -> None:
 def test_cascade_deep_branches() -> None:
     from logitgate.cascade import _verdict_fields
 
-    with pytest.raises(ConfigurationError, match="prior_weight must be between 0.0 and 1.0"):
+    with pytest.raises(ConfigurationError, match=r"prior_weight must be in \[0\.0, 1\.0\]"):
         fuse_escalated_verdict(None, Verdict(passed=True, status=DecisionStatus.PASSED, triggered_layer="L", total_latency_ms=1.0), prior_weight=1.5)
 
     v_base = Verdict(passed=True, status=DecisionStatus.PASSED, triggered_layer="TestLayer", total_latency_ms=5.0)
@@ -2175,8 +2177,8 @@ def test_logit_gate_and_choice_score_validation_and_features() -> None:
     with pytest.raises(ConfigurationError, match="ScoreGate requires single-digit integer bounds"):
         ScoreGate(rubric="R", min_score=-1, max_score=5, backend=backend)
 
-    with pytest.raises(ConfigurationError, match=r"threshold \(6\.0\) must be between min_score"):
-        ScoreGate(rubric="R", min_score=1, max_score=5, threshold=6.0, backend=backend)
+    with pytest.raises(ConfigurationError, match=r"pass_threshold \(6\.0\) must be between min_score"):
+        ScoreGate(rubric="R", min_score=1, max_score=5, pass_threshold=6.0, backend=backend)
 
     with pytest.raises(ConfigurationError, match="fail_threshold .* must be between min_score"):
         ScoreGate(rubric="R", min_score=1, max_score=5, fail_threshold=0.5, backend=backend)
@@ -2184,18 +2186,18 @@ def test_logit_gate_and_choice_score_validation_and_features() -> None:
     with pytest.raises(ConfigurationError, match="fail_threshold .* must be between min_score"):
         ScoreGate(rubric="R", min_score=1, max_score=5, fail_threshold=4.0, backend=backend)
 
-    # MultiRubricGate aevaluate_batch error branches
+    # LogitGate aevaluate_rubrics error branches
     lg_batch = LogitGate(rubric="R", backend=backend)
     with pytest.raises(ConfigurationError, match="fail_fast must be a bool"):
-        asyncio.run(lg_batch.aevaluate_batch("cand", ["R1"], fail_fast="not_bool"))  # type: ignore[arg-type]
+        asyncio.run(lg_batch.aevaluate_rubrics("cand", ["R1"], fail_fast="not_bool"))  # type: ignore[arg-type]
 
     with pytest.raises(ConfigurationError, match="rubrics must be a sequence of rubric strings"):
-        asyncio.run(lg_batch.aevaluate_batch("cand", "not_seq"))
+        asyncio.run(lg_batch.aevaluate_rubrics("cand", "not_seq"))
 
     with pytest.raises(ConfigurationError, match="Each rubric in rubrics must be a non-empty string"):
-        asyncio.run(lg_batch.aevaluate_batch("cand", [""]))
+        asyncio.run(lg_batch.aevaluate_rubrics("cand", [""]))
 
-    assert asyncio.run(lg_batch.aevaluate_batch("cand", [])) == []
+    assert asyncio.run(lg_batch.aevaluate_rubrics("cand", [])) == []
 
 
 @pytest.mark.asyncio
@@ -2204,13 +2206,13 @@ async def test_logit_gate_aevaluate_batch_modes() -> None:
     lg = LogitGate(rubric="R", pass_threshold=0.8, backend=backend_fail)
 
     # fail_fast with first failed
-    res_ff = await lg.aevaluate_batch("cand", ["R1", "R2", "R3"], fail_fast=True)
+    res_ff = await lg.aevaluate_rubrics("cand", ["R1", "R2", "R3"], fail_fast=True)
     assert len(res_ff) == 1
     assert res_ff[0].status == DecisionStatus.FAILED
 
     backend_pass = StubBackend(default_prob=0.9)
     lg_pass = LogitGate(rubric="R", pass_threshold=0.8, backend=backend_pass)
-    res_all = await lg_pass.aevaluate_batch("cand", ["R1", "R2", "R3"], fail_fast=False)
+    res_all = await lg_pass.aevaluate_rubrics("cand", ["R1", "R2", "R3"], fail_fast=False)
     assert len(res_all) == 3
 
 
@@ -2313,10 +2315,10 @@ def test_rank_gate_validation_and_tournament_modes() -> None:
     with pytest.raises(ConfigurationError, match="Invalid mode 'invalid_mode'"):
         RankGate(rubric="R", mode="invalid_mode")  # type: ignore[arg-type]
 
-    with pytest.raises(ConfigurationError, match="rubric cannot be empty or whitespace"):
+    with pytest.raises(ConfigurationError, match="rubric must be a non-empty string"):
         RankGate(rubric="   ")
 
-    with pytest.raises(ConfigurationError, match="context must be a string or None"):
+    with pytest.raises(ConfigurationError, match="context must be a string, sequence of strings, or None"):
         RankGate(rubric="R", context=123)  # type: ignore[arg-type]
 
     rg = RankGate(rubric="R", backend=StubBackend(default_prob=0.9))
@@ -3325,12 +3327,12 @@ def test_logit_gate_prompts_and_snapshots_exhaustion(tmp_path: Path) -> None:
     assert "Rubric B" in p_fwd
     assert p_rev is not None and "Rubric B" in p_rev
 
-    # 3. LogitGate evaluate_batch empty rubrics
-    assert lg.evaluate_batch("cand", []) == []
+    # 3. LogitGate evaluate_rubrics empty rubrics
+    assert lg.evaluate_rubrics("cand", []) == []
 
-    # 4. LogitGate evaluate_batch fail_fast=True with failure
+    # 4. LogitGate evaluate_rubrics fail_fast=True with failure
     lg_batch_ff = LogitGate(rubric="R", pass_threshold=0.8, backend=StubBackend(default_prob=0.1))
-    res_batch_ff = lg_batch_ff.evaluate_batch("cand", ["R1", "R2"], fail_fast=True)
+    res_batch_ff = lg_batch_ff.evaluate_rubrics("cand", ["R1", "R2"], fail_fast=True)
     assert len(res_batch_ff) == 1
 
     # 5. ChoiceGate save_on_fail in evaluate and aevaluate
@@ -3353,7 +3355,7 @@ def test_logit_gate_prompts_and_snapshots_exhaustion(tmp_path: Path) -> None:
     sg = ScoreGate(rubric="Rate 1 to 5", fail_threshold=2.0, min_score=1, max_score=5, backend=backend)
     assert "Rate 1 to 5" in repr(sg)
     cfg_sg = sg.replay_config()
-    assert cfg_sg["threshold"] == 3.5
+    assert cfg_sg["pass_threshold"] == 3.5
 
     v_sg_fail = ScoreGate(
         rubric="R",
@@ -3379,7 +3381,7 @@ async def test_choice_gate_async_failure_snapshot(tmp_path: Path) -> None:
 
 def test_rank_gate_deep_validation_and_listwise_error() -> None:
     # 1. _normalize_context with invalid type
-    with pytest.raises(ConfigurationError, match="context must be a string or None"):
+    with pytest.raises(ConfigurationError, match="context must be a string, sequence of strings, or None"):
         RankGate(rubric="R", context=object())  # type: ignore[arg-type]
 
     # 2. _normalize_candidates with non-mapping, non-sequence
@@ -3403,13 +3405,17 @@ def test_rank_gate_deep_validation_and_listwise_error() -> None:
         RankGate(rubric="R", min_confidence=1.5)
 
     # 7. Invalid max_positional_bias on RankGate
-    with pytest.raises(ConfigurationError, match="max_positional_bias must be a positive float"):
+    with pytest.raises(ConfigurationError, match=r"max_positional_bias must be a finite float > 0\.0"):
         RankGate(rubric="R", max_positional_bias=-0.5)
 
     # 8. _compute_listwise_verdict with empty top_list raises BackendError
+    from logitgate.gates.rank_gate import _BatchQueryResult
+
     rg = RankGate(rubric="R", mode="listwise")
     with pytest.raises(BackendError, match="Backend returned no token log-probabilities"):
-        rg._compute_listwise_verdict([("A", "c1"), ("B", "c2")], ["A", "B"], [[0, 1]], [], 0.0, {})
+        rg._compute_listwise_verdict(
+            [("A", "c1"), ("B", "c2")], ["A", "B"], [[0, 1]], _BatchQueryResult(top_list=[]), 0.0, {}
+        )
 
 
 def test_profile_and_permutation_deep_branches() -> None:
@@ -3553,16 +3559,16 @@ def test_logit_gate_meta_calibrator_and_eval_batch_validation() -> None:
     v_single = lg_mc._verdict_from_logprobs(top_fwd, None, time.perf_counter())
     assert v_single.passed is True
 
-    # 2. evaluate_batch validation errors
+    # 2. evaluate_rubrics validation errors
     lg = LogitGate(rubric="R", backend=backend)
     with pytest.raises(ConfigurationError, match="fail_fast must be a bool"):
-        lg.evaluate_batch("cand", ["R1"], fail_fast="invalid")  # type: ignore[arg-type]
+        lg.evaluate_rubrics("cand", ["R1"], fail_fast="invalid")  # type: ignore[arg-type]
 
     with pytest.raises(ConfigurationError, match="rubrics must be a sequence of rubric strings"):
-        lg.evaluate_batch("cand", "not_a_sequence")
+        lg.evaluate_rubrics("cand", "not_a_sequence")
 
     with pytest.raises(ConfigurationError, match="Each rubric in rubrics must be a non-empty string"):
-        lg.evaluate_batch("cand", ["   "])
+        lg.evaluate_rubrics("cand", ["   "])
 
 
 @pytest.mark.asyncio
@@ -3585,7 +3591,7 @@ async def test_logit_gate_aevaluate_batch_fail_fast_multi_item() -> None:
         return [{"token": "B", "logprob": -3.5}, {"token": "A", "logprob": -0.05}]
 
     lg.backend.aquery_top_logprobs = _mock_aquery  # type: ignore[assignment,method-assign]
-    results = await lg.aevaluate_batch("cand", ["Rubric 1", "Rubric 2", "Rubric 3"], fail_fast=True)
+    results = await lg.aevaluate_rubrics("cand", ["Rubric 1", "Rubric 2", "Rubric 3"], fail_fast=True)
     assert len(results) == 2
     assert results[0].passed is True
     assert results[1].passed is False

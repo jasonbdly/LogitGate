@@ -23,9 +23,9 @@ from logitgate import (
     VerdictCache,
     compute_ks_two_sample,
     compute_psi,
-    compute_verdict_cache_key,
     detect_telemetry_drift,
 )
+from logitgate.cache import compute_verdict_cache_key
 from logitgate.cli import main as cli_main
 from logitgate.models import LayerTrace
 from logitgate.telemetry import JsonlTelemetrySink, TelemetryRecord, hash_candidate

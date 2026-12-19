@@ -12,11 +12,15 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from logitgate._io import DEFAULT_MAX_READ_BYTES, read_regular_text_nofollow
 from logitgate.debiasing.inversion import _sanitize_nonce, render_candidate
 from logitgate.distill._io import atomic_write_json_nofollow, read_json_object_nofollow
 from logitgate.exceptions import ConfigurationError
 from logitgate.telemetry.models import DistillationRecord
 
+_BM25_K1: float = 1.5
+_BM25_B: float = 0.75
+_PRIORITY_TIE_BREAK_WEIGHT: float = 0.15
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
 _STOPWORDS: frozenset[str] = frozenset({
     "a",
@@ -170,13 +174,8 @@ def _load_generic_cases(
                 raise ConfigurationError(f"Dataset JSON '{p}' must contain a list of items.")
             raw_items: Sequence[Any] = raw_text
         elif suffix == ".jsonl":
-            from logitgate.telemetry.sinks import (
-                _DEFAULT_MAX_READ_BYTES,
-                read_regular_text_nofollow,
-            )
-
             txt = read_regular_text_nofollow(
-                p, max_bytes=_DEFAULT_MAX_READ_BYTES, label="dataset JSONL"
+                p, max_bytes=DEFAULT_MAX_READ_BYTES, artifact_name="dataset JSONL"
             )
             raw_items = [json.loads(ln) for ln in txt.splitlines() if ln.strip()]
         elif suffix in (".md", ".markdown"):
@@ -217,6 +216,15 @@ def _load_generic_cases(
                 continue
             if not rubric or not cand:
                 continue
+            raw_disc = item.get("_disc_bonus", 0.0)
+            disc_bonus = (
+                float(raw_disc)
+                if isinstance(raw_disc, (int, float))
+                and not isinstance(raw_disc, bool)
+                and math.isfinite(float(raw_disc))
+                and float(raw_disc) > 0.0
+                else 0.0
+            )
             normalized.append({
                 "id": str(item.get("id") or item.get("event_id") or f"item_{idx}"),
                 "rubric": rubric,
@@ -226,6 +234,7 @@ def _load_generic_cases(
                 "rationale": str(
                     item.get("teacher_reason") or item.get("rationale") or item.get("reason") or ""
                 ),
+                "_disc_bonus": disc_bonus,
             })
         else:
             rubric = str(getattr(item, "rubric", "") or "").strip()
@@ -250,18 +259,245 @@ def _load_generic_cases(
 
 
 def read_json_or_array_nofollow(path: Path) -> Any:
-    from logitgate.telemetry.sinks import (
-        _DEFAULT_MAX_READ_BYTES,
-        read_regular_text_nofollow,
-    )
-
     txt = read_regular_text_nofollow(
-        path, max_bytes=_DEFAULT_MAX_READ_BYTES, label="dataset JSON"
+        path, max_bytes=DEFAULT_MAX_READ_BYTES, artifact_name="dataset JSON"
     )
     try:
         return json.loads(txt)
     except ValueError as exc:
         raise ConfigurationError(f"Invalid JSON in '{path}': {exc}") from exc
+
+
+def _make_contrastive_pair(
+    pair_id: str,
+    rubric: str,
+    p_item: Mapping[str, Any],
+    n_item: Mapping[str, Any],
+    *,
+    priority_score: float,
+    max_candidate_chars: int,
+    max_rationale_chars: int,
+    use_item_rubrics: bool = False,
+) -> ContrastiveAnchorPair:
+    pos_rubric = str(p_item["rubric"]) if use_item_rubrics else rubric
+    neg_rubric = str(n_item["rubric"]) if use_item_rubrics else rubric
+    pos_ex = AnchorExemplar(
+        exemplar_id=p_item["id"],
+        rubric=pos_rubric,
+        candidate=_truncate_anchor_candidate(p_item["candidate"], max_candidate_chars * 2),
+        passed=True,
+        rationale=_condense_rationale(
+            p_item["rationale"], passed=True, max_chars=max_rationale_chars
+        ),
+        domain=p_item.get("domain"),
+        candidate_sha256=_sha256_norm(p_item["candidate"]),
+    )
+    neg_ex = AnchorExemplar(
+        exemplar_id=n_item["id"],
+        rubric=neg_rubric,
+        candidate=_truncate_anchor_candidate(n_item["candidate"], max_candidate_chars * 2),
+        passed=False,
+        rationale=_condense_rationale(
+            n_item["rationale"], passed=False, max_chars=max_rationale_chars
+        ),
+        domain=n_item.get("domain"),
+        candidate_sha256=_sha256_norm(n_item["candidate"]),
+    )
+    domain = p_item.get("domain") if use_item_rubrics else (p_item.get("domain") or n_item.get("domain"))
+    return ContrastiveAnchorPair(
+        pair_id=pair_id,
+        rubric=rubric,
+        domain=domain,
+        positive=pos_ex,
+        negative=neg_ex,
+        priority_score=round(max(0.0, priority_score), 4),
+    )
+
+
+def _pair_within_rubric(
+    rubric: str,
+    group: Sequence[Mapping[str, Any]],
+    *,
+    start_idx: int,
+    max_candidate_chars: int,
+    max_rationale_chars: int,
+) -> list[ContrastiveAnchorPair]:
+    """Greedily pairs positives and negatives within a rubric by lexical similarity + discrepancy bonus."""
+    positives = [g for g in group if g["passed"]]
+    negatives = [g for g in group if not g["passed"]]
+    if not positives or not negatives:
+        return []
+
+    candidate_combos: list[tuple[float, int, int]] = []
+    for pi, p_item in enumerate(positives):
+        for ni, n_item in enumerate(negatives):
+            sim = _jaccard_tokens(p_item["candidate"], n_item["candidate"])
+            has_teacher = 0.25 if (p_item["rationale"] and n_item["rationale"]) else 0.0
+            disc_bonus = 0.5 * (
+                float(p_item.get("_disc_bonus", 0.0)) + float(n_item.get("_disc_bonus", 0.0))
+            )
+            candidate_combos.append((sim + has_teacher + disc_bonus, pi, ni))
+    candidate_combos.sort(key=lambda t: t[0], reverse=True)
+
+    used_pos: set[int] = set()
+    used_neg: set[int] = set()
+    pairs: list[ContrastiveAnchorPair] = []
+    for score, pi, ni in candidate_combos:
+        if pi in used_pos or ni in used_neg:
+            continue
+        used_pos.add(pi)
+        used_neg.add(ni)
+        pairs.append(
+            _make_contrastive_pair(
+                pair_id=f"pair_{start_idx + len(pairs)}",
+                rubric=rubric,
+                p_item=positives[pi],
+                n_item=negatives[ni],
+                priority_score=1.0 + max(0.0, score),
+                max_candidate_chars=max_candidate_chars,
+                max_rationale_chars=max_rationale_chars,
+            )
+        )
+    return pairs
+
+
+def _pair_cross_rubric_fallback(
+    by_rubric: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    max_bank_pairs: int,
+    max_candidate_chars: int,
+    max_rationale_chars: int,
+) -> list[ContrastiveAnchorPair]:
+    """Fallback cross-rubric pairing when every rubric contains only a single polarity."""
+    all_pos = [g for grp in by_rubric.values() for g in grp if g["passed"]]
+    all_neg = [g for grp in by_rubric.values() for g in grp if not g["passed"]]
+    if not all_pos or not all_neg:
+        raise ConfigurationError(
+            "DistilledAnchorBank requires at least one passing and one failing item."
+        )
+    all_pos.sort(key=lambda g: float(g.get("_disc_bonus", 0.0)), reverse=True)
+    all_neg.sort(key=lambda g: float(g.get("_disc_bonus", 0.0)), reverse=True)
+
+    pairs: list[ContrastiveAnchorPair] = []
+    for idx in range(min(len(all_pos), len(all_neg), max_bank_pairs)):
+        p_item = all_pos[idx]
+        n_item = all_neg[idx]
+        disc_bonus = 0.5 * (
+            float(p_item.get("_disc_bonus", 0.0)) + float(n_item.get("_disc_bonus", 0.0))
+        )
+        pairs.append(
+            _make_contrastive_pair(
+                pair_id=f"pair_{idx}",
+                rubric=p_item["rubric"],
+                p_item=p_item,
+                n_item=n_item,
+                priority_score=1.0 + max(0.0, disc_bonus),
+                max_candidate_chars=max_candidate_chars,
+                max_rationale_chars=max_rationale_chars,
+                use_item_rubrics=True,
+            )
+        )
+    return pairs
+
+
+def _diversify_pairs(
+    compiled_pairs: Sequence[ContrastiveAnchorPair],
+    *,
+    max_bank_pairs: int,
+) -> list[ContrastiveAnchorPair]:
+    """Diversifies pairs round-robin across ``(domain, rubric)`` buckets while favoring high priority."""
+    ordered = sorted(compiled_pairs, key=lambda pr: pr.priority_score, reverse=True)
+    if len(ordered) <= max_bank_pairs:
+        return ordered
+    by_bucket: dict[tuple[str, str], list[ContrastiveAnchorPair]] = {}
+    for pr in ordered:
+        by_bucket.setdefault((pr.domain or "_default", pr.rubric), []).append(pr)
+    bucket_keys = sorted(by_bucket.keys())
+    selected: list[ContrastiveAnchorPair] = []
+    cursor = 0
+    while len(selected) < max_bank_pairs and any(by_bucket.values()):
+        bk = bucket_keys[cursor % len(bucket_keys)]
+        cursor += 1
+        if by_bucket[bk]:
+            selected.append(by_bucket[bk].pop(0))
+    return selected
+
+
+def _filter_eligible_pairs(
+    pairs: Sequence[ContrastiveAnchorPair],
+    *,
+    query_set: set[str],
+    cand_hash: str | None,
+    eff_min_overlap: float,
+) -> list[ContrastiveAnchorPair]:
+    """Filters out exact candidate matches and pairs below ``eff_min_overlap``."""
+    eligible: list[ContrastiveAnchorPair] = []
+    for pr in pairs:
+        if cand_hash is not None and (
+            pr.positive.candidate_sha256 == cand_hash
+            or pr.negative.candidate_sha256 == cand_hash
+        ):
+            continue
+        if eff_min_overlap > 0.0:
+            rub_set = set(_tokenize_bm25(pr.rubric))
+            min_sz = min(len(query_set), len(rub_set))
+            overlap = (len(query_set & rub_set) / float(min_sz)) if min_sz > 0 else 0.0
+            if overlap < eff_min_overlap:
+                continue
+        eligible.append(pr)
+    return eligible
+
+
+def _rank_and_diversify_bm25(
+    eligible: Sequence[ContrastiveAnchorPair],
+    query_tokens: Sequence[str],
+    *,
+    target_k: int,
+) -> list[ContrastiveAnchorPair]:
+    """Ranks eligible pairs via Okapi BM25 + priority tie-break and diversifies across rubrics."""
+    docs = [_tokenize_bm25(f"{pr.rubric} {pr.domain or ''}") for pr in eligible]
+    n_docs = len(docs)
+    avg_dl = max(1.0, sum(len(d) for d in docs) / float(n_docs))
+    df: Counter[str] = Counter()
+    for d in docs:
+        for tok in set(d):
+            df[tok] += 1
+
+    scored: list[tuple[float, int]] = []
+    for idx, (pr, doc_toks) in enumerate(zip(eligible, docs, strict=True)):
+        tf = Counter(doc_toks)
+        dl = len(doc_toks)
+        bm25 = 0.0
+        for q in query_tokens:
+            f = tf.get(q, 0)
+            if f == 0:
+                continue
+            n_q = df.get(q, 0)
+            idf = math.log(1.0 + (n_docs - n_q + 0.5) / (n_q + 0.5))
+            denom = f + _BM25_K1 * (1.0 - _BM25_B + _BM25_B * (dl / avg_dl))
+            bm25 += idf * ((f * (_BM25_K1 + 1.0)) / max(denom, 1e-9))
+        tie_break = _PRIORITY_TIE_BREAK_WEIGHT * math.log1p(pr.priority_score)
+        scored.append((bm25 + tie_break, idx))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+
+    chosen: list[ContrastiveAnchorPair] = []
+    seen_rubrics: set[str] = set()
+    deferred: list[ContrastiveAnchorPair] = []
+    for _, idx in scored:
+        pr = eligible[idx]
+        if pr.rubric not in seen_rubrics:
+            chosen.append(pr)
+            seen_rubrics.add(pr.rubric)
+            if len(chosen) >= target_k:
+                return chosen
+        else:
+            deferred.append(pr)
+    for pr in deferred:
+        chosen.append(pr)
+        if len(chosen) >= target_k:
+            break
+    return chosen
 
 
 class DistilledAnchorBank(BaseModel):
@@ -343,124 +579,25 @@ class DistilledAnchorBank(BaseModel):
 
         compiled_pairs: list[ContrastiveAnchorPair] = []
         for rubric, group in by_rubric.items():
-            positives = [g for g in group if g["passed"]]
-            negatives = [g for g in group if not g["passed"]]
-            if not positives or not negatives:
-                continue
-
-            # Greedily pair (pos, neg) with highest lexical overlap -> natural minimal pairs!
-            used_pos: set[int] = set()
-            used_neg: set[int] = set()
-            candidate_combos: list[tuple[float, int, int]] = []
-            for pi, p_item in enumerate(positives):
-                for ni, n_item in enumerate(negatives):
-                    sim = _jaccard_tokens(p_item["candidate"], n_item["candidate"])
-                    has_teacher = 0.25 if (p_item["rationale"] and n_item["rationale"]) else 0.0
-                    candidate_combos.append((sim + has_teacher, pi, ni))
-            candidate_combos.sort(key=lambda t: t[0], reverse=True)
-
-            for score, pi, ni in candidate_combos:
-                if pi in used_pos or ni in used_neg:
-                    continue
-                used_pos.add(pi)
-                used_neg.add(ni)
-                p_item = positives[pi]
-                n_item = negatives[ni]
-                pos_ex = AnchorExemplar(
-                    exemplar_id=p_item["id"],
-                    rubric=rubric,
-                    candidate=_truncate_anchor_candidate(p_item["candidate"], max_candidate_chars * 2),
-                    passed=True,
-                    rationale=_condense_rationale(
-                        p_item["rationale"], passed=True, max_chars=max_rationale_chars
-                    ),
-                    domain=p_item.get("domain"),
-                    candidate_sha256=_sha256_norm(p_item["candidate"]),
+            compiled_pairs.extend(
+                _pair_within_rubric(
+                    rubric,
+                    group,
+                    start_idx=len(compiled_pairs),
+                    max_candidate_chars=max_candidate_chars,
+                    max_rationale_chars=max_rationale_chars,
                 )
-                neg_ex = AnchorExemplar(
-                    exemplar_id=n_item["id"],
-                    rubric=rubric,
-                    candidate=_truncate_anchor_candidate(n_item["candidate"], max_candidate_chars * 2),
-                    passed=False,
-                    rationale=_condense_rationale(
-                        n_item["rationale"], passed=False, max_chars=max_rationale_chars
-                    ),
-                    domain=n_item.get("domain"),
-                    candidate_sha256=_sha256_norm(n_item["candidate"]),
-                )
-                compiled_pairs.append(
-                    ContrastiveAnchorPair(
-                        pair_id=f"pair_{len(compiled_pairs)}",
-                        rubric=rubric,
-                        domain=p_item.get("domain") or n_item.get("domain"),
-                        positive=pos_ex,
-                        negative=neg_ex,
-                        priority_score=round(1.0 + max(0.0, score), 4),
-                    )
-                )
+            )
 
         if not compiled_pairs:
-            # Fallback cross-rubric pairing if every rubric had only a single polarity
-            all_pos = [
-                g for grp in by_rubric.values() for g in grp if g["passed"]
-            ]
-            all_neg = [
-                g for grp in by_rubric.values() for g in grp if not g["passed"]
-            ]
-            if not all_pos or not all_neg:
-                raise ConfigurationError(
-                    "DistilledAnchorBank requires at least one passing and one failing item."
-                )
-            for idx in range(min(len(all_pos), len(all_neg), max_bank_pairs)):
-                p_item = all_pos[idx]
-                n_item = all_neg[idx]
-                compiled_pairs.append(
-                    ContrastiveAnchorPair(
-                        pair_id=f"pair_{idx}",
-                        rubric=p_item["rubric"],
-                        domain=p_item.get("domain"),
-                        positive=AnchorExemplar(
-                            exemplar_id=p_item["id"],
-                            rubric=p_item["rubric"],
-                            candidate=_truncate_anchor_candidate(p_item["candidate"], max_candidate_chars * 2),
-                            passed=True,
-                            rationale=_condense_rationale(
-                                p_item["rationale"], passed=True, max_chars=max_rationale_chars
-                            ),
-                            domain=p_item.get("domain"),
-                            candidate_sha256=_sha256_norm(p_item["candidate"]),
-                        ),
-                        negative=AnchorExemplar(
-                            exemplar_id=n_item["id"],
-                            rubric=n_item["rubric"],
-                            candidate=_truncate_anchor_candidate(n_item["candidate"], max_candidate_chars * 2),
-                            passed=False,
-                            rationale=_condense_rationale(
-                                n_item["rationale"], passed=False, max_chars=max_rationale_chars
-                            ),
-                            domain=n_item.get("domain"),
-                            candidate_sha256=_sha256_norm(n_item["candidate"]),
-                        ),
-                        priority_score=1.0,
-                    )
-                )
+            compiled_pairs = _pair_cross_rubric_fallback(
+                by_rubric,
+                max_bank_pairs=max_bank_pairs,
+                max_candidate_chars=max_candidate_chars,
+                max_rationale_chars=max_rationale_chars,
+            )
 
-        # Diversify across domains while keeping highest-priority counterfactual pairs first.
-        compiled_pairs.sort(key=lambda pr: pr.priority_score, reverse=True)
-        selected: list[ContrastiveAnchorPair] = []
-        if len(compiled_pairs) <= max_bank_pairs:
-            selected = compiled_pairs
-        else:
-            by_bucket: dict[tuple[str, str], list[ContrastiveAnchorPair]] = {}
-            for pr in compiled_pairs:
-                by_bucket.setdefault((pr.domain or "_default", pr.rubric), []).append(pr)
-            bucket_keys = sorted(by_bucket.keys())
-            cursor = 0
-            while len(selected) < max_bank_pairs and any(by_bucket.values()):
-                bk = bucket_keys[cursor % len(bucket_keys)]
-                cursor += 1
-                if by_bucket[bk]:
-                    selected.append(by_bucket[bk].pop(0))
+        selected = _diversify_pairs(compiled_pairs, max_bank_pairs=max_bank_pairs)
 
         source_str = str(cases_or_path) if isinstance(cases_or_path, (str, Path)) else "in_memory_dataset"
         return cls(
@@ -552,74 +689,15 @@ class DistilledAnchorBank(BaseModel):
             cand_hash = _sha256_norm(render_candidate(candidate))
 
         query_tokens = _tokenize_bm25(rubric)
-        query_set = set(query_tokens)
-
-        eligible: list[ContrastiveAnchorPair] = []
-        for pr in self.pairs:
-            if cand_hash is not None and (
-                pr.positive.candidate_sha256 == cand_hash
-                or pr.negative.candidate_sha256 == cand_hash
-            ):
-                continue
-            if eff_min_overlap > 0.0:
-                rub_set = set(_tokenize_bm25(pr.rubric))
-                min_sz = min(len(query_set), len(rub_set))
-                overlap = (len(query_set & rub_set) / float(min_sz)) if min_sz > 0 else 0.0
-                if overlap < eff_min_overlap:
-                    continue
-            eligible.append(pr)
+        eligible = _filter_eligible_pairs(
+            self.pairs,
+            query_set=set(query_tokens),
+            cand_hash=cand_hash,
+            eff_min_overlap=eff_min_overlap,
+        )
         if not eligible:
             return []
-
-        docs = [
-            _tokenize_bm25(f"{pr.rubric} {pr.domain or ''}")
-            for pr in eligible
-        ]
-        n_docs = len(docs)
-        avg_dl = max(1.0, sum(len(d) for d in docs) / float(n_docs))
-        df: Counter[str] = Counter()
-        for d in docs:
-            for tok in set(d):
-                df[tok] += 1
-
-        k1 = 1.5
-        b = 0.75
-        scored: list[tuple[float, int]] = []
-        for idx, (pr, doc_toks) in enumerate(zip(eligible, docs, strict=True)):
-            tf = Counter(doc_toks)
-            dl = len(doc_toks)
-            bm25 = 0.0
-            for q in query_tokens:
-                f = tf.get(q, 0)
-                if f == 0:
-                    continue
-                n_q = df.get(q, 0)
-                idf = math.log(1.0 + (n_docs - n_q + 0.5) / (n_q + 0.5))
-                denom = f + k1 * (1.0 - b + b * (dl / avg_dl))
-                bm25 += idf * ((f * (k1 + 1.0)) / max(denom, 1e-9))
-            tie_break = 0.15 * math.log1p(pr.priority_score)
-            scored.append((bm25 + tie_break, idx))
-
-        scored.sort(key=lambda item: (-item[0], item[1]))
-
-        # Diversify across distinct rubrics/domains when target_k > 1.
-        chosen: list[ContrastiveAnchorPair] = []
-        seen_rubrics: set[str] = set()
-        deferred: list[ContrastiveAnchorPair] = []
-        for _, idx in scored:
-            pr = eligible[idx]
-            if pr.rubric not in seen_rubrics:
-                chosen.append(pr)
-                seen_rubrics.add(pr.rubric)
-                if len(chosen) >= target_k:
-                    return chosen
-            else:
-                deferred.append(pr)
-        for pr in deferred:
-            chosen.append(pr)
-            if len(chosen) >= target_k:
-                break
-        return chosen
+        return _rank_and_diversify_bm25(eligible, query_tokens, target_k=target_k)
 
     def format_anchor_block(
         self,

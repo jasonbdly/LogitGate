@@ -77,11 +77,11 @@ Different model servers format their next-word probability scores differently un
 
 **Problem & deployment**: Keeps high-throughput batch evaluation and live guardrail services resilient against transient `429`/`503` rate limits and brief network blips without retrying permanent `4xx` configuration or auth errors.
 
-`OllamaBackend`, `OpenAICompatBackend`, and `GeminiBackend` implement transient HTTP retries (`timeout=30.0`, `max_retries=2`, `retry_backoff_base=0.25`, `retry_max_wait=5.0` by default) and connection pooling via `_HTTPClientMixin`, while `LlamaCppBackend` inherits `_HTTPClientMixin` for client pooling and event-loop lifecycle only.
+`OllamaBackend`, `OpenAICompatBackend`, `GeminiBackend`, and `LlamaCppBackend` all implement transient HTTP retries and connection pooling via `_HTTPClientMixin` (`_post_with_retry()` / `_apost_with_retry()`). Default retry settings are `timeout=30.0`, `max_retries=2`, `retry_backoff_base=0.25`, `retry_max_wait=5.0` on `OllamaBackend`, `OpenAICompatBackend`, and `GeminiBackend`, and `timeout=30.0`, `max_retries=2`, `retry_backoff_base=0.5`, `retry_max_wait=10.0` on `LlamaCppBackend`.
 
 ### Transient Retries & Exponential Backoff
 
-`OllamaBackend`, `OpenAICompatBackend`, and `GeminiBackend` retry only transient failures (`{408, 429, 502, 503, 504}` and `httpx.TransportError`). Permanent client errors (`4xx` such as 400 Bad Request, 401 Unauthorized, 404 Not Found) fail immediately without wasted retry cycles.
+All four HTTP backends (`OllamaBackend`, `OpenAICompatBackend`, `GeminiBackend`, and `LlamaCppBackend`) retry only transient failures (`{408, 429, 502, 503, 504}` and `httpx.TransportError`). Permanent client errors (`4xx` such as 400 Bad Request, 401 Unauthorized, 404 Not Found) fail immediately without wasted retry cycles.
 
 ```python
 from logitgate.backends import OllamaBackend
@@ -126,7 +126,7 @@ LogitGate resolves this with two explicit routing strategies:
 
 ### Strategy A: Sidecar Evaluation (`on_unsupported_logprobs="sidecar"`)
 
-Keep the primary frontier model for candidate generation or Layer 2 escalation, and delegate Layer 1 first-token logit evaluation via `sidecar_backend` to either a local GPU model (e.g., `ollama://localhost:11434/qwen2.5:3b`) or a cloud logprob backend such as `GeminiBackend` (`gemini://gemini-2.5-flash`).
+Keep the primary frontier model for candidate generation or Layer 2 escalation, and delegate Layer 1 first-token logit evaluation via `sidecar_backend` (with optional `sidecar_model` override) to either a local GPU model (e.g., `ollama://localhost:11434/qwen2.5:3b`) or a cloud logprob backend such as `GeminiBackend` (`gemini://gemini-2.5-flash`).
 
 ```python
 from logitgate import LogitGate

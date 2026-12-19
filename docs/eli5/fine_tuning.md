@@ -30,7 +30,7 @@ If Tier A is keeping a worked reference sheet on your desk, Tier B is running sh
 
 1. **Frozen base model**: Your 3B open-weights model (`Llama 3.2`, `Qwen 2.5`, `Gemma`, or `Mistral`) keeps its original ~6 GB weights untouched.
 2. **Compact plug-in adapter**: Training produces only a `15-50 MB` add-on file (**LoRA adapter**, short for Low-Rank Adaptation) containing the learned rubric adjustments.
-3. **Ready-to-run server configs**: LogitGate automatically writes deployment scripts for Ollama, vLLM, and llama.cpp right alongside the adapter.
+3. **Calibrated artifacts & ready-to-run server configs**: After training, LogitGate runs a single pass over the adapter to save a calibrated bundle and profile (`distillation_bundle.json`, `calibration_profile.json`), and writes deployment scripts for Ollama, vLLM, and llama.cpp right alongside the adapter.
 
 **Where to use it:** High-throughput, fixed-domain evaluation pipelines running on dedicated GPUs where you want zero extra prompt tokens and tight domain accuracy from a compact 3B model. *(Skip it if standard `LogitGate` or a `<50 KB` Tier-A JSON bundle already meets your latency and escalation targets.)*
 

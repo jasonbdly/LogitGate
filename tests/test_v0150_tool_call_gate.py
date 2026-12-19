@@ -909,7 +909,7 @@ def test_stage0_deterministic_failure_short_circuits_cascade_adjudicate() -> Non
         trigger="adjudicate",
         save_on_fail=False,
     )
-    casc = Cascade([tc_fail_stage0, judge], save_failures=False)
+    casc = Cascade([tc_fail_stage0, judge], save_on_fail=False)
 
     # 1. Stage-0 deterministic security violation MUST NOT escalate to JudgeGate(trigger='adjudicate')
     v_attack = casc.evaluate({"name": "bash", "arguments": {"command": "rm -rf / --no-preserve-root"}})

@@ -3,13 +3,13 @@ from __future__ import annotations
 import asyncio
 import math
 import secrets
-import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
+from logitgate._validation import first_not_none
 from logitgate.backends.base import LogitBackend, resolve_logit_backend
 from logitgate.calibration.lifecycle import (
     TopLogprobs,
@@ -30,11 +30,7 @@ from logitgate.calibration.lifecycle import (
     _validate_prob_threshold,
     _warn_if_profile_model_mismatch,
 )
-from logitgate.config import (
-    LogitGateDefaults,
-    get_default_model,
-    is_temperature_configured,
-)
+from logitgate.config import LogitGateDefaults, get_default_model
 from logitgate.debiasing.inversion import (
     compile_batch_binary_prompt,
     compile_binary_prompt,
@@ -51,37 +47,25 @@ from logitgate.debiasing.softmax import (
     has_any_target_token,
 )
 from logitgate.exceptions import ConfigurationError, UnsupportedLogprobsError
+from logitgate.gates._logit_common import (
+    LogprobQueryOutcome,
+    UnsupportedLogprobsPolicy,
+    aensure_gate_calibrated,
+    aexecute_logprob_queries,
+    aquery_prompts_with_warmup,
+    build_escalate_unsupported_verdict,
+    close_owned_resources,
+    ensure_gate_calibrated,
+    execute_logprob_queries,
+    resolve_logit_backend_via_gate,
+    resolve_rag_kwargs,
+    validate_unsupported_logprobs_policy,
+)
+from logitgate.gates._logit_common import (
+    validate_rag_context_and_query as _validate_rag_context_and_query,
+)
 from logitgate.gates.base import BaseGate, BatchErrorPolicy, _make_batch_error_verdict
 from logitgate.models import DecisionStatus, LayerTrace, Verdict
-from logitgate.snapshot import persist_failure_snapshot
-
-UnsupportedLogprobsPolicy = Literal["raise", "escalate", "sidecar"]
-
-
-def _validate_rag_context_and_query(
-    context: Any, query: Any
-) -> None:
-    if context is not None:
-        if isinstance(context, bool):
-            raise ConfigurationError("context cannot be a boolean")
-        if not isinstance(context, (str, Sequence)):
-            raise ConfigurationError(
-                f"context must be a string, sequence of strings, or None, got {type(context).__name__}"
-            )
-        if isinstance(context, Sequence) and not isinstance(context, str):
-            for idx, c in enumerate(context):
-                if isinstance(c, bool):
-                    raise ConfigurationError(
-                        f"context chunk at index {idx} cannot be a boolean"
-                    )
-                if not isinstance(c, (str, Mapping)) and not hasattr(c, "__dict__"):
-                    raise ConfigurationError(
-                        f"context chunk at index {idx} must be a string or structured object, got {type(c).__name__}"
-                    )
-    if query is not None and (isinstance(query, bool) or not isinstance(query, str)):
-        raise ConfigurationError(
-            f"query must be a string or None, got {type(query).__name__}"
-        )
 
 if TYPE_CHECKING:
     from logitgate.calibration.adaptive import AdaptiveConformalController
@@ -94,26 +78,36 @@ if TYPE_CHECKING:
     from logitgate.gates.score_gate import ScoreGate
 
 
-def _get_lg_mod() -> Any:
-    return sys.modules.get("logitgate.gates.logit_gate")
-
-
-def _call_lazy_calibrate_sync(model_name: str, backend: LogitBackend, *, binary: bool) -> float:
-    mod = _get_lg_mod()
-    fn = getattr(mod, "_lazy_calibrate_sync", _lazy_calibrate_sync) if mod else _lazy_calibrate_sync
-    return fn(model_name, backend, binary=binary)
-
-
-async def _call_lazy_calibrate_async(model_name: str, backend: LogitBackend, *, binary: bool) -> float:
-    mod = _get_lg_mod()
-    fn = getattr(mod, "_lazy_calibrate_async", _lazy_calibrate_async) if mod else _lazy_calibrate_async
-    return await fn(model_name, backend, binary=binary)
-
-
-def _call_resolve_logit_backend(backend_spec: Any, **kwargs: Any) -> LogitBackend:
-    mod = _get_lg_mod()
-    fn = getattr(mod, "resolve_logit_backend", resolve_logit_backend) if mod else resolve_logit_backend
-    return cast(LogitBackend, fn(backend_spec, **kwargs))
+def _validate_rubrics_batch_args(
+    rubrics: Sequence[str],
+    fail_fast: bool,
+    on_error: BatchErrorPolicy,
+    max_concurrency: int | None = None,
+) -> None:
+    if on_error not in ("raise", "abstain", "fail"):
+        raise ConfigurationError(
+            f"on_error must be one of 'raise', 'abstain', or 'fail', got {on_error!r}"
+        )
+    if (
+        max_concurrency is not None
+        and (
+            isinstance(max_concurrency, bool)
+            or not isinstance(max_concurrency, int)
+            or max_concurrency < 1
+        )
+    ):
+        raise ConfigurationError(
+            f"max_concurrency must be an integer >= 1 or None, got {max_concurrency!r}"
+        )
+    if not isinstance(fail_fast, bool):
+        raise ConfigurationError(f"fail_fast must be a bool, got {fail_fast!r}")
+    if isinstance(rubrics, (str, bytes)):
+        raise ConfigurationError(
+            "rubrics must be a sequence of rubric strings, not a single string"
+        )
+    for r in rubrics:
+        if not isinstance(r, str) or not r.strip():
+            raise ConfigurationError("Each rubric in rubrics must be a non-empty string")
 
 
 class LogitGate(BaseGate):
@@ -181,6 +175,7 @@ class LogitGate(BaseGate):
         telemetry_sink: Any = None,
         cache: Any = None,
     ) -> None:
+        from logitgate.cache import resolve_verdict_cache
         from logitgate.calibration.adaptive import AdaptiveConformalController as _ACI
         from logitgate.calibration.profile import resolve_calibration_profile
         from logitgate.distill.anchor_bank import resolve_anchor_bank
@@ -194,37 +189,33 @@ class LogitGate(BaseGate):
                 f"got {type(adaptive_controller).__name__}"
             )
         resolved_bundle = resolve_distillation_bundle(distillation_bundle)
-        resolved_anchors = resolve_anchor_bank(anchor_bank)
-        if resolved_anchors is None and resolved_bundle is not None:
-            resolved_anchors = resolved_bundle.anchor_bank
-        resolved_meta = resolve_meta_calibrator(meta_calibrator)
-        if resolved_meta is None and resolved_bundle is not None:
-            resolved_meta = resolved_bundle.meta_calibrator
+        resolved_anchors = first_not_none(
+            resolve_anchor_bank(anchor_bank),
+            resolved_bundle.anchor_bank if resolved_bundle is not None else None,
+        )
+        resolved_meta = first_not_none(
+            resolve_meta_calibrator(meta_calibrator),
+            resolved_bundle.meta_calibrator if resolved_bundle is not None else None,
+        )
         resolved_unanchored_meta = (
             resolved_bundle.unanchored_meta_calibrator
             if meta_calibrator is None and resolved_bundle is not None
             else None
         )
         explicit_profile = resolve_calibration_profile(profile)
-        loaded_profile = explicit_profile
-        if loaded_profile is None and resolved_bundle is not None:
-            loaded_profile = resolved_bundle.profile
-        if loaded_profile is None and adaptive_controller is not None:
-            loaded_profile = adaptive_controller.profile
-        resolved_sink = resolve_telemetry_sink(telemetry_sink)
+        loaded_profile = first_not_none(
+            explicit_profile,
+            resolved_bundle.profile if resolved_bundle is not None else None,
+            adaptive_controller.profile if adaptive_controller is not None else None,
+        )
+
         if preset is not None:
             if preset == "strict":
-                default_pass = 0.90
-                default_fail = 0.25
-                default_sym = True
+                default_pass, default_fail, default_sym = 0.90, 0.25, True
             elif preset == "balanced":
-                default_pass = 0.85
-                default_fail = 0.20
-                default_sym = True
+                default_pass, default_fail, default_sym = 0.85, 0.20, True
             elif preset == "fast_triage":
-                default_pass = 0.80
-                default_fail = 0.20
-                default_sym = False
+                default_pass, default_fail, default_sym = 0.80, 0.20, False
             else:
                 raise ConfigurationError(
                     f"Invalid preset '{preset}'. Must be one of ['strict', 'balanced', 'fast_triage']"
@@ -234,47 +225,21 @@ class LogitGate(BaseGate):
             default_fail = LogitGateDefaults.fail_threshold
             default_sym = True
 
-        raw_pass_thresh = (
-            pass_threshold
-            if pass_threshold is not None
-            else (
-                explicit_profile.pass_threshold
-                if explicit_profile is not None and explicit_profile.pass_threshold is not None
-                else (
-                    resolved_meta.pass_threshold
-                    if resolved_meta is not None and resolved_meta.pass_threshold is not None
-                    else (
-                        loaded_profile.pass_threshold
-                        if loaded_profile is not None and loaded_profile.pass_threshold is not None
-                        else (
-                            adaptive_controller.base_pass_threshold
-                            if adaptive_controller is not None
-                            else default_pass
-                        )
-                    )
-                )
-            )
+        raw_pass_thresh: Any = first_not_none(
+            pass_threshold,
+            explicit_profile.pass_threshold if explicit_profile is not None else None,
+            resolved_meta.pass_threshold if resolved_meta is not None else None,
+            loaded_profile.pass_threshold if loaded_profile is not None else None,
+            adaptive_controller.base_pass_threshold if adaptive_controller is not None else None,
+            default_pass,
         )
-        raw_fail_thresh = (
-            fail_threshold
-            if fail_threshold is not None
-            else (
-                explicit_profile.fail_threshold
-                if explicit_profile is not None and explicit_profile.fail_threshold is not None
-                else (
-                    resolved_meta.fail_threshold
-                    if resolved_meta is not None and resolved_meta.fail_threshold is not None
-                    else (
-                        loaded_profile.fail_threshold
-                        if loaded_profile is not None and loaded_profile.fail_threshold is not None
-                        else (
-                            adaptive_controller.base_fail_threshold
-                            if adaptive_controller is not None
-                            else default_fail
-                        )
-                    )
-                )
-            )
+        raw_fail_thresh: Any = first_not_none(
+            fail_threshold,
+            explicit_profile.fail_threshold if explicit_profile is not None else None,
+            resolved_meta.fail_threshold if resolved_meta is not None else None,
+            loaded_profile.fail_threshold if loaded_profile is not None else None,
+            adaptive_controller.base_fail_threshold if adaptive_controller is not None else None,
+            default_fail,
         )
         effective_sym = (
             default_sym if symmetric_debiasing is None else bool(symmetric_debiasing)
@@ -286,42 +251,49 @@ class LogitGate(BaseGate):
         effective_fail_thresh = _validate_prob_threshold("fail_threshold", raw_fail_thresh)
         if effective_pass_thresh <= effective_fail_thresh:
             raise ConfigurationError(
-                f"pass_threshold ({effective_pass_thresh}) must be strictly greater than fail_threshold ({effective_fail_thresh})"
+                f"pass_threshold ({effective_pass_thresh}) must be strictly greater than "
+                f"fail_threshold ({effective_fail_thresh})"
             )
 
+        bias_val: float | None = None
         if max_positional_bias is not None:
-            if isinstance(max_positional_bias, bool) or not isinstance(max_positional_bias, (int, float)):
+            if isinstance(max_positional_bias, bool) or not isinstance(
+                max_positional_bias, (int, float)
+            ):
                 raise ConfigurationError(
                     f"max_positional_bias must be a positive float, got {max_positional_bias!r}"
                 )
-            bias_val = float(max_positional_bias)
-            if not math.isfinite(bias_val) or bias_val <= 0.0:
+            bias_f = float(max_positional_bias)
+            if not math.isfinite(bias_f) or bias_f <= 0.0:
                 raise ConfigurationError(
                     f"max_positional_bias must be a positive float, got {max_positional_bias!r}"
                 )
-        else:
-            bias_val = None
+            bias_val = bias_f
         effective_warm_prefix = _validate_optional_bool("warm_prefix", warm_prefix)
 
         _validate_rag_context_and_query(context, query)
-        if on_unsupported_logprobs not in ("raise", "escalate", "sidecar"):
-            raise ConfigurationError(
-                f"Invalid on_unsupported_logprobs '{on_unsupported_logprobs}'. "
-                f"Must be one of ['raise', 'escalate', 'sidecar']"
-            )
-        if on_unsupported_logprobs == "sidecar" and sidecar_backend is None:
-            raise ConfigurationError("sidecar_backend is required when on_unsupported_logprobs='sidecar'")
+        validated_policy = validate_unsupported_logprobs_policy(
+            on_unsupported_logprobs, sidecar_backend
+        )
 
+        owns_sink = isinstance(telemetry_sink, str) or hasattr(telemetry_sink, "__fspath__")
+        owns_cache = isinstance(cache, (str, Path))
         owns_backend = not isinstance(backend, LogitBackend)
-        resolved_backend = _call_resolve_logit_backend(backend, model=model)
         owns_sidecar = False
+        resolved_sink: Any = None
+        resolved_backend: LogitBackend | None = None
         resolved_sidecar: LogitBackend | None = None
+        resolved_cache: Any = None
         eff_sidecar_model: str | None = None
         sidecar_temp = 1.0
         try:
+            resolved_sink = resolve_telemetry_sink(telemetry_sink)
+            resolved_backend = resolve_logit_backend_via_gate(backend, model=model)
             if sidecar_backend is not None:
                 owns_sidecar = not isinstance(sidecar_backend, LogitBackend)
-                resolved_sidecar = _call_resolve_logit_backend(sidecar_backend, model=sidecar_model)
+                resolved_sidecar = resolve_logit_backend_via_gate(
+                    sidecar_backend, model=sidecar_model
+                )
                 eff_sidecar_model = (
                     sidecar_model
                     or getattr(resolved_sidecar, "model", None)
@@ -349,14 +321,14 @@ class LogitGate(BaseGate):
                 loaded_profile,
                 binary=True,
             )
-            from logitgate.cache import resolve_verdict_cache
-
             resolved_cache = resolve_verdict_cache(cache)
         except BaseException:
-            if owns_backend:
-                resolved_backend.close()
-            if owns_sidecar and resolved_sidecar is not None:
-                resolved_sidecar.close()
+            close_owned_resources(
+                (owns_backend, resolved_backend),
+                (owns_sidecar, resolved_sidecar),
+                (owns_cache, resolved_cache),
+                (owns_sink, resolved_sink),
+            )
             raise
 
         _warn_if_profile_model_mismatch(loaded_profile, effective_model, name)
@@ -373,7 +345,7 @@ class LogitGate(BaseGate):
         self.logit_temperature = effective_temp
         self.context = context
         self.query = query
-        self.on_unsupported_logprobs = on_unsupported_logprobs
+        self.on_unsupported_logprobs: UnsupportedLogprobsPolicy = validated_policy
         self.sidecar_backend = resolved_sidecar
         self.sidecar_model = eff_sidecar_model
         self.sidecar_temperature = sidecar_temp
@@ -401,27 +373,222 @@ class LogitGate(BaseGate):
         self.cache = resolved_cache
         self.name = name
         self._owns_backend = owns_backend
-        self._owns_cache = isinstance(cache, (str, Path))
-        self._owns_sink = isinstance(telemetry_sink, str) or hasattr(telemetry_sink, "__fspath__")
+        self._owns_cache = owns_cache
+        self._owns_sink = owns_sink
 
-    def close(self) -> None:
-        """Safely close any owned resources (backend, cache, sidecar). Idempotent."""
-        super().close()
-        if getattr(self, "_owns_sidecar_backend", False):
-            sb = getattr(self, "sidecar_backend", None)
-            if sb is not None and hasattr(sb, "close"):
-                sb.close()
+    def evaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
+        from logitgate.cache import lookup_cached_verdict
 
-    async def aclose(self) -> None:
-        """Safely and asynchronously close any owned resources. Idempotent."""
-        await super().aclose()
-        if getattr(self, "_owns_sidecar_backend", False):
-            sb = getattr(self, "sidecar_backend", None)
-            if sb is not None:
-                if hasattr(sb, "aclose"):
-                    await sb.aclose()
-                elif hasattr(sb, "close"):
-                    sb.close()
+        eff_context, eff_query = resolve_rag_kwargs(kwargs, self.context, self.query)
+        self._ensure_calibrated()
+        hit = lookup_cached_verdict(
+            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
+        )
+        if hit is not None:
+            return self._finalize_verdict(
+                hit,
+                candidate,
+                call_kwargs=kwargs,
+                rubric_text=self.rubric,
+                cache_hit=True,
+                model_override=self.model,
+            )
+        t0 = time.perf_counter()
+        nonce = secrets.token_hex(8)
+        forward, reverse, was_anchored = self._binary_prompts_with_anchor_flag(
+            candidate, boundary_nonce=nonce, context=eff_context, query=eff_query
+        )
+        try:
+            outcome = self._execute_queries(forward, reverse)
+        except UnsupportedLogprobsError as exc:
+            if self.on_unsupported_logprobs == "escalate":
+                return self._escalate_unsupported(candidate, str(exc), t0, kwargs)
+            raise
+        verdict = self._verdict_from_logprobs(
+            outcome.top_fwd,
+            outcome.top_rev,
+            t0,
+            anchored=was_anchored,
+            sidecar_used=outcome.sidecar_used,
+            sidecar_spec=outcome.sidecar_spec,
+            effective_temp=outcome.effective_temp,
+        )
+        return self._finalize_verdict(
+            verdict,
+            candidate,
+            call_kwargs=kwargs,
+            rubric_text=self.rubric,
+            model_override=self.model,
+        )
+
+    async def aevaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
+        from logitgate.cache import lookup_cached_verdict
+
+        eff_context, eff_query = resolve_rag_kwargs(kwargs, self.context, self.query)
+        await self._aensure_calibrated()
+        hit = lookup_cached_verdict(
+            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
+        )
+        if hit is not None:
+            return self._finalize_verdict(
+                hit,
+                candidate,
+                call_kwargs=kwargs,
+                rubric_text=self.rubric,
+                cache_hit=True,
+                model_override=self.model,
+            )
+        t0 = time.perf_counter()
+        nonce = secrets.token_hex(8)
+        forward, reverse, was_anchored = self._binary_prompts_with_anchor_flag(
+            candidate, boundary_nonce=nonce, context=eff_context, query=eff_query
+        )
+        try:
+            outcome = await self._aexecute_queries(forward, reverse)
+        except UnsupportedLogprobsError as exc:
+            if self.on_unsupported_logprobs == "escalate":
+                return self._escalate_unsupported(candidate, str(exc), t0, kwargs)
+            raise
+        verdict = self._verdict_from_logprobs(
+            outcome.top_fwd,
+            outcome.top_rev,
+            t0,
+            anchored=was_anchored,
+            sidecar_used=outcome.sidecar_used,
+            sidecar_spec=outcome.sidecar_spec,
+            effective_temp=outcome.effective_temp,
+        )
+        return self._finalize_verdict(
+            verdict,
+            candidate,
+            call_kwargs=kwargs,
+            rubric_text=self.rubric,
+            model_override=self.model,
+        )
+
+    def evaluate_rubrics(
+        self,
+        candidate: Any,
+        rubrics: Sequence[str],
+        *,
+        fail_fast: bool = False,
+        on_error: BatchErrorPolicy = "raise",
+        **kwargs: Any,
+    ) -> list[Verdict]:
+        """Evaluates one candidate against multiple atomic rubrics sharing a KV-cache prefix."""
+        _validate_rubrics_batch_args(rubrics, fail_fast, on_error)
+        if not rubrics:
+            return []
+        eff_context, eff_query = resolve_rag_kwargs(kwargs, self.context, self.query)
+
+        self._ensure_calibrated()
+        nonce = secrets.token_hex(8)
+        results: list[Verdict] = []
+        for idx in range(len(rubrics)):
+            t0 = time.perf_counter()
+            try:
+                forward, reverse, was_anchored = self._binary_prompts_with_anchor_flag(
+                    candidate,
+                    rubrics,
+                    rubric_index=idx,
+                    boundary_nonce=nonce,
+                    context=eff_context,
+                    query=eff_query,
+                )
+                outcome = self._execute_queries(forward, reverse)
+                verdict = self._verdict_from_logprobs(
+                    outcome.top_fwd,
+                    outcome.top_rev,
+                    t0,
+                    anchored=was_anchored,
+                    sidecar_used=outcome.sidecar_used,
+                    sidecar_spec=outcome.sidecar_spec,
+                    effective_temp=outcome.effective_temp,
+                )
+            except UnsupportedLogprobsError as exc:
+                if self.on_unsupported_logprobs == "escalate":
+                    verdict = self._escalate_unsupported(candidate, str(exc), t0, kwargs)
+                elif on_error == "raise":
+                    raise
+                else:
+                    verdict = _make_batch_error_verdict(self, exc, on_error, t0)
+            except Exception as exc:
+                if on_error == "raise":
+                    raise
+                verdict = _make_batch_error_verdict(self, exc, on_error, t0)
+            results.append(verdict)
+            if fail_fast and verdict.status == DecisionStatus.FAILED:
+                break
+        return results
+
+    async def aevaluate_rubrics(
+        self,
+        candidate: Any,
+        rubrics: Sequence[str],
+        *,
+        fail_fast: bool = False,
+        max_concurrency: int | None = None,
+        on_error: BatchErrorPolicy = "raise",
+        **kwargs: Any,
+    ) -> list[Verdict]:
+        """Asynchronously evaluates one candidate against multiple atomic rubrics, warming the shared prefix first."""
+        _validate_rubrics_batch_args(rubrics, fail_fast, on_error, max_concurrency=max_concurrency)
+        if not rubrics:
+            return []
+        eff_context, eff_query = resolve_rag_kwargs(kwargs, self.context, self.query)
+
+        await self._aensure_calibrated()
+        nonce = secrets.token_hex(8)
+        sem = asyncio.Semaphore(max_concurrency if max_concurrency is not None else 32)
+
+        async def _eval_single(idx: int) -> Verdict:
+            async with sem:
+                t0 = time.perf_counter()
+                try:
+                    forward, reverse, was_anchored = self._binary_prompts_with_anchor_flag(
+                        candidate,
+                        rubrics,
+                        rubric_index=idx,
+                        boundary_nonce=nonce,
+                        context=eff_context,
+                        query=eff_query,
+                    )
+                    outcome = await self._aexecute_queries(forward, reverse)
+                    return self._verdict_from_logprobs(
+                        outcome.top_fwd,
+                        outcome.top_rev,
+                        t0,
+                        anchored=was_anchored,
+                        sidecar_used=outcome.sidecar_used,
+                        sidecar_spec=outcome.sidecar_spec,
+                        effective_temp=outcome.effective_temp,
+                    )
+                except UnsupportedLogprobsError as exc:
+                    if self.on_unsupported_logprobs == "escalate":
+                        return self._escalate_unsupported(candidate, str(exc), t0, kwargs)
+                    if on_error == "raise":
+                        raise
+                    return _make_batch_error_verdict(self, exc, on_error, t0)
+                except Exception as exc:
+                    if on_error == "raise":
+                        raise
+                    return _make_batch_error_verdict(self, exc, on_error, t0)
+
+        first_verdict = await _eval_single(0)
+        if fail_fast:
+            if first_verdict.status == DecisionStatus.FAILED:
+                return [first_verdict]
+            results = [first_verdict]
+            for idx in range(1, len(rubrics)):
+                verdict = await _eval_single(idx)
+                results.append(verdict)
+                if verdict.status == DecisionStatus.FAILED:
+                    break
+            return results
+        rest_verdicts = await asyncio.gather(
+            *[_eval_single(idx) for idx in range(1, len(rubrics))]
+        )
+        return [first_verdict, *rest_verdicts]
 
     @property
     def calibration_profile(self) -> CalibrationProfile | None:
@@ -464,50 +631,9 @@ class LogitGate(BaseGate):
             config["model"] = model
         if self.calibration_profile is not None:
             config["calibration_profile"] = self.calibration_profile.model_dump(mode="json")
-        dist_bundle = getattr(self, "distillation_bundle", None)
-        if dist_bundle is not None:
-            config["distillation_bundle"] = dist_bundle.model_dump(mode="json")
+        if self.distillation_bundle is not None:
+            config["distillation_bundle"] = self.distillation_bundle.model_dump(mode="json")
         return config
-
-    def _handle_failure_snapshot(
-        self, candidate: Any, verdict: Verdict, *, _is_cache_hit: bool = False, **kwargs: Any
-    ) -> Verdict:
-        from logitgate.cache import store_cached_verdict
-        from logitgate.telemetry.sinks import emit_verdict_telemetry
-
-        call_kw = kwargs
-        if _is_cache_hit:
-            raw_tags = kwargs.get("telemetry_tags")
-            merged_tags = dict(raw_tags) if isinstance(raw_tags, dict) else {}
-            merged_tags["cache_hit"] = True
-            call_kw = {**kwargs, "telemetry_tags": merged_tags}
-        else:
-            store_cached_verdict(
-                self, candidate, verdict, gate_cache=self.cache, call_kwargs=kwargs
-            )
-
-        emit_verdict_telemetry(
-            verdict,
-            candidate=candidate,
-            gate_name=self.name,
-            gate_type="LogitGate",
-            rubric=self.rubric,
-            model=self.model,
-            backend=self.backend,
-            gate_sink=self.telemetry_sink,
-            call_kwargs=call_kw,
-        )
-        if verdict.passed:
-            return verdict
-        return persist_failure_snapshot(
-            verdict,
-            candidate=candidate,
-            rubric=self.rubric,
-            gate_config=self.replay_config(),
-            save_on_fail=kwargs.get("save_on_fail", self.save_on_fail),
-            test_name=kwargs.get("test_name"),
-            snapshot_dir=kwargs.get("snapshot_dir"),
-        )
 
     def __repr__(self) -> str:
         rubric_repr = repr(self.rubric[:40] + "..." if len(self.rubric) > 40 else self.rubric)
@@ -566,7 +692,11 @@ class LogitGate(BaseGate):
                 query=query,
             )
 
-        return build("A", "B"), (build("B", "A") if self.symmetric_debiasing else None), was_anchored
+        return (
+            build("A", "B"),
+            (build("B", "A") if self.symmetric_debiasing else None),
+            was_anchored,
+        )
 
     def _binary_prompts(
         self,
@@ -588,151 +718,78 @@ class LogitGate(BaseGate):
         )
         return fwd, rev
 
-    def _query(self, prompt: str) -> list[dict[str, Any]]:
+    def _query(self, prompt: str) -> TopLogprobs:
         return self.backend.query_top_logprobs(prompt, top_k=10, allowed_tokens=["A", "B"])
 
     async def _aquery_pair(
         self, forward: str, reverse: str | None
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
-        if reverse is None:
-            return await self.backend.aquery_top_logprobs(forward, top_k=10, allowed_tokens=["A", "B"]), None
-        if _resolve_warm_prefix(self.warm_prefix, self.backend):
-            top_fwd = await self.backend.aquery_top_logprobs(forward, top_k=10, allowed_tokens=["A", "B"])
-            top_rev = await self.backend.aquery_top_logprobs(reverse, top_k=10, allowed_tokens=["A", "B"])
-            return top_fwd, top_rev
-        top_fwd, top_rev = await asyncio.gather(
-            self.backend.aquery_top_logprobs(forward, top_k=10, allowed_tokens=["A", "B"]),
-            self.backend.aquery_top_logprobs(reverse, top_k=10, allowed_tokens=["A", "B"]),
+    ) -> tuple[TopLogprobs, TopLogprobs | None]:
+        prompts = [forward] if reverse is None else [forward, reverse]
+        results = await aquery_prompts_with_warmup(
+            self.backend,
+            prompts,
+            top_k=10,
+            allowed_tokens=("A", "B"),
+            warm_prefix=self.warm_prefix,
         )
-        return top_fwd, top_rev
+        return results[0], (results[1] if len(results) > 1 else None)
 
     def _escalate_unsupported(
         self,
         candidate: Any,
         exc_msg: str,
         t0: float,
-        kwargs: dict[str, Any],
+        kwargs: Mapping[str, Any],
     ) -> Verdict:
-        latency = (time.perf_counter() - t0) * 1000.0
-        reason = f"[{self.name}] Backend does not support logprobs; escalating ({exc_msg})"
-        trace = LayerTrace(
-            layer_name=self.name,
-            status=DecisionStatus.AMBIGUOUS,
-            latency_ms=latency,
-            tokens_generated=0,
-            metadata={
-                "abstained_reason": "unsupported_logprobs",
-                "fallback_policy": "escalate",
-            },
+        verdict = build_escalate_unsupported_verdict(self.name, exc_msg, t0)
+        return self._finalize_verdict(
+            verdict,
+            candidate,
+            call_kwargs=kwargs,
+            rubric_text=self.rubric,
+            model_override=self.model,
         )
-        verdict = Verdict(
-            passed=False,
-            status=DecisionStatus.AMBIGUOUS,
-            probability=None,
-            triggered_layer=self.name,
-            total_latency_ms=latency,
-            total_tokens_generated=0,
-            reason=reason,
-            traces=[trace],
+
+    def _execute_queries(self, forward: str, reverse: str | None) -> LogprobQueryOutcome:
+        prompts = [forward] if reverse is None else [forward, reverse]
+        return execute_logprob_queries(
+            self.backend,
+            prompts,
+            top_k=10,
+            allowed_tokens=("A", "B"),
+            on_unsupported_logprobs=self.on_unsupported_logprobs,
+            sidecar_backend=self.sidecar_backend,
+            logit_temperature=self.logit_temperature,
+            sidecar_temperature=self.sidecar_temperature,
+            query_fn=self._query,
         )
-        return self._handle_failure_snapshot(candidate, verdict, **kwargs)
 
-    def _execute_queries(
-        self, forward: str, reverse: str | None
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, bool, str | None, float]:
-        from logitgate.backends.base import infer_backend_spec
+    async def _aexecute_queries(self, forward: str, reverse: str | None) -> LogprobQueryOutcome:
+        prompts = [forward] if reverse is None else [forward, reverse]
 
-        backend = self.backend
-        supports = getattr(backend, "supports_logprobs", True) is not False
-        if not supports:
-            if self.on_unsupported_logprobs == "raise":
-                raise UnsupportedLogprobsError(
-                    f"Backend '{getattr(backend, 'model', 'unknown')}' does not support logprobs."
-                )
-            if self.on_unsupported_logprobs == "escalate":
-                raise UnsupportedLogprobsError("Backend does not support logprobs")
-            if self.sidecar_backend is None:
-                raise ConfigurationError("sidecar_backend is required when on_unsupported_logprobs='sidecar'")
-            top_fwd = self.sidecar_backend.query_top_logprobs(forward, top_k=10, allowed_tokens=["A", "B"])
-            top_rev = (
-                self.sidecar_backend.query_top_logprobs(reverse, top_k=10, allowed_tokens=["A", "B"])
-                if reverse is not None
-                else None
+        async def _pair_adapter(batch: Sequence[str]) -> list[TopLogprobs]:
+            fwd_lp, rev_lp = await self._aquery_pair(
+                batch[0], batch[1] if len(batch) > 1 else None
             )
-            spec = infer_backend_spec(self.sidecar_backend)
-            return top_fwd, top_rev, True, spec, self.sidecar_temperature
+            return [fwd_lp] if rev_lp is None else [fwd_lp, rev_lp]
 
-        try:
-            top_fwd = self._query(forward)
-            top_rev = self._query(reverse) if reverse is not None else None
-            return top_fwd, top_rev, False, None, self.logit_temperature
-        except UnsupportedLogprobsError as exc:
-            if self.on_unsupported_logprobs in ("raise", "escalate"):
-                raise
-            if self.sidecar_backend is None:
-                raise ConfigurationError("sidecar_backend is required when on_unsupported_logprobs='sidecar'") from exc
-            top_fwd = self.sidecar_backend.query_top_logprobs(forward, top_k=10, allowed_tokens=["A", "B"])
-            top_rev = (
-                self.sidecar_backend.query_top_logprobs(reverse, top_k=10, allowed_tokens=["A", "B"])
-                if reverse is not None
-                else None
-            )
-            spec = infer_backend_spec(self.sidecar_backend)
-            return top_fwd, top_rev, True, spec, self.sidecar_temperature
-
-    async def _aquery_sidecar(
-        self, forward: str, reverse: str | None
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
-        if self.sidecar_backend is None:
-            raise ConfigurationError("sidecar_backend is required when on_unsupported_logprobs='sidecar'")
-        if reverse is None:
-            return await self.sidecar_backend.aquery_top_logprobs(forward, top_k=10, allowed_tokens=["A", "B"]), None
-        if _resolve_warm_prefix(self.warm_prefix, self.sidecar_backend):
-            top_fwd = await self.sidecar_backend.aquery_top_logprobs(forward, top_k=10, allowed_tokens=["A", "B"])
-            top_rev = await self.sidecar_backend.aquery_top_logprobs(reverse, top_k=10, allowed_tokens=["A", "B"])
-            return top_fwd, top_rev
-        top_fwd, top_rev = await asyncio.gather(
-            self.sidecar_backend.aquery_top_logprobs(forward, top_k=10, allowed_tokens=["A", "B"]),
-            self.sidecar_backend.aquery_top_logprobs(reverse, top_k=10, allowed_tokens=["A", "B"]),
+        return await aexecute_logprob_queries(
+            self.backend,
+            prompts,
+            top_k=10,
+            allowed_tokens=("A", "B"),
+            warm_prefix=self.warm_prefix,
+            on_unsupported_logprobs=self.on_unsupported_logprobs,
+            sidecar_backend=self.sidecar_backend,
+            logit_temperature=self.logit_temperature,
+            sidecar_temperature=self.sidecar_temperature,
+            aquery_prompts_fn=_pair_adapter,
         )
-        return top_fwd, top_rev
-
-    async def _aexecute_queries(
-        self, forward: str, reverse: str | None
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, bool, str | None, float]:
-        from logitgate.backends.base import infer_backend_spec
-
-        backend = self.backend
-        supports = getattr(backend, "supports_logprobs", True) is not False
-        if not supports:
-            if self.on_unsupported_logprobs == "raise":
-                raise UnsupportedLogprobsError(
-                    f"Backend '{getattr(backend, 'model', 'unknown')}' does not support logprobs."
-                )
-            if self.on_unsupported_logprobs == "escalate":
-                raise UnsupportedLogprobsError("Backend does not support logprobs")
-            if self.sidecar_backend is None:
-                raise ConfigurationError("sidecar_backend is required when on_unsupported_logprobs='sidecar'")
-            top_fwd, top_rev = await self._aquery_sidecar(forward, reverse)
-            spec = infer_backend_spec(self.sidecar_backend)
-            return top_fwd, top_rev, True, spec, self.sidecar_temperature
-
-        try:
-            top_fwd, top_rev = await self._aquery_pair(forward, reverse)
-            return top_fwd, top_rev, False, None, self.logit_temperature
-        except UnsupportedLogprobsError as exc:
-            if self.on_unsupported_logprobs in ("raise", "escalate"):
-                raise
-            if self.sidecar_backend is None:
-                raise ConfigurationError("sidecar_backend is required when on_unsupported_logprobs='sidecar'") from exc
-            top_fwd, top_rev = await self._aquery_sidecar(forward, reverse)
-            spec = infer_backend_spec(self.sidecar_backend)
-            return top_fwd, top_rev, True, spec, self.sidecar_temperature
 
     def _verdict_from_logprobs(
         self,
-        top_fwd: list[dict[str, Any]],
-        top_rev: list[dict[str, Any]] | None,
+        top_fwd: TopLogprobs,
+        top_rev: TopLogprobs | None,
         t0: float,
         *,
         anchored: bool = False,
@@ -802,14 +859,23 @@ class LogitGate(BaseGate):
         eff_pass_lo = 0.0
         force_ambig = False
         if aci is not None:
-            (
-                aci_theta,
-                eff_fail_thresh,
-                eff_pass_thresh,
-                eff_fail_lo,
-                eff_pass_lo,
-                force_ambig,
-            ) = aci.current_decision_state()
+            decision_state: Any = aci.current_decision_state()
+            if isinstance(decision_state, tuple):
+                (
+                    aci_theta,
+                    eff_fail_thresh,
+                    eff_pass_thresh,
+                    eff_fail_lo,
+                    eff_pass_lo,
+                    force_ambig,
+                ) = decision_state
+            else:
+                aci_theta = decision_state.theta
+                eff_fail_thresh = decision_state.fail_threshold
+                eff_pass_thresh = decision_state.pass_threshold
+                eff_fail_lo = decision_state.fail_log_odds
+                eff_pass_lo = decision_state.pass_log_odds
+                force_ambig = decision_state.force_ambiguous
 
         abstained_reason: str | None = None
         if not fwd_has_target or not rev_has_target:
@@ -823,7 +889,9 @@ class LogitGate(BaseGate):
             and pos_bias > self.max_positional_bias
         ):
             status = DecisionStatus.AMBIGUOUS
-            abstained_reason = f"positional_bias_exceeded ({pos_bias:.4f} > {self.max_positional_bias:.4f})"
+            abstained_reason = (
+                f"positional_bias_exceeded ({pos_bias:.4f} > {self.max_positional_bias:.4f})"
+            )
         elif force_ambig:
             status = DecisionStatus.AMBIGUOUS
             abstained_reason = "adaptive_conformal_band_saturated"
@@ -895,320 +963,10 @@ class LogitGate(BaseGate):
         )
 
     def _ensure_calibrated(self) -> None:
-        if not self._needs_lazy_calibration or not self.model:
-            return
-        with self._calibration_lock:
-            if not self._needs_lazy_calibration:
-                return
-            if not LogitGateDefaults.auto_calibrate or is_temperature_configured():
-                self._needs_lazy_calibration = False
-                return
-            self.logit_temperature = _call_lazy_calibrate_sync(self.model, self.backend, binary=True)
-            self._needs_lazy_calibration = False
+        ensure_gate_calibrated(self, binary=True)
 
     async def _aensure_calibrated(self) -> None:
-        if not self._needs_lazy_calibration or not self.model:
-            return
-        if not LogitGateDefaults.auto_calibrate or is_temperature_configured():
-            self._needs_lazy_calibration = False
-            return
-        temp = await _call_lazy_calibrate_async(self.model, self.backend, binary=True)
-        with self._calibration_lock:
-            self.logit_temperature = temp
-            self._needs_lazy_calibration = False
-
-    def evaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
-        from logitgate.cache import lookup_cached_verdict
-
-        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
-        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
-        _validate_rag_context_and_query(eff_context, eff_query)
-
-        self._ensure_calibrated()
-        hit = lookup_cached_verdict(
-            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
-        )
-        if hit is not None:
-            return self._handle_failure_snapshot(
-                candidate, hit, _is_cache_hit=True, **kwargs
-            )
-        t0 = time.perf_counter()
-        nonce = secrets.token_hex(8)
-        forward, reverse, was_anchored = self._binary_prompts_with_anchor_flag(
-            candidate, boundary_nonce=nonce, context=eff_context, query=eff_query
-        )
-        try:
-            top_fwd, top_rev, sidecar_used, sidecar_spec, eff_temp = self._execute_queries(forward, reverse)
-        except UnsupportedLogprobsError as exc:
-            if self.on_unsupported_logprobs == "escalate":
-                return self._escalate_unsupported(candidate, str(exc), t0, kwargs)
-            raise
-        return self._handle_failure_snapshot(
-            candidate,
-            self._verdict_from_logprobs(
-                top_fwd,
-                top_rev,
-                t0,
-                anchored=was_anchored,
-                sidecar_used=sidecar_used,
-                sidecar_spec=sidecar_spec,
-                effective_temp=eff_temp,
-            ),
-            **kwargs,
-        )
-
-    async def aevaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
-        from logitgate.cache import lookup_cached_verdict
-
-        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
-        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
-        _validate_rag_context_and_query(eff_context, eff_query)
-
-        await self._aensure_calibrated()
-        hit = lookup_cached_verdict(
-            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
-        )
-        if hit is not None:
-            return self._handle_failure_snapshot(
-                candidate, hit, _is_cache_hit=True, **kwargs
-            )
-        t0 = time.perf_counter()
-        nonce = secrets.token_hex(8)
-        forward, reverse, was_anchored = self._binary_prompts_with_anchor_flag(
-            candidate, boundary_nonce=nonce, context=eff_context, query=eff_query
-        )
-        try:
-            top_fwd, top_rev, sidecar_used, sidecar_spec, eff_temp = await self._aexecute_queries(forward, reverse)
-        except UnsupportedLogprobsError as exc:
-            if self.on_unsupported_logprobs == "escalate":
-                return self._escalate_unsupported(candidate, str(exc), t0, kwargs)
-            raise
-        return self._handle_failure_snapshot(
-            candidate,
-            self._verdict_from_logprobs(
-                top_fwd,
-                top_rev,
-                t0,
-                anchored=was_anchored,
-                sidecar_used=sidecar_used,
-                sidecar_spec=sidecar_spec,
-                effective_temp=eff_temp,
-            ),
-            **kwargs,
-        )
-
-    def evaluate_batch(  # type: ignore[override]
-        self,
-        candidate: Any = None,
-        rubrics: Sequence[str] | None = None,
-        *,
-        candidates: Sequence[Any] | None = None,
-        fail_fast: bool = False,
-        on_error: BatchErrorPolicy = "raise",
-        **kwargs: Any,
-    ) -> list[Verdict]:
-        """Evaluates several atomic rubrics against one candidate, or a batch of candidates.
-
-        When rubrics is provided, evaluates the single candidate against rubrics sharing
-        one cached prefix. When rubrics is None, evaluates the batch of candidates.
-        """
-        if on_error not in ("raise", "abstain", "fail"):
-            raise ConfigurationError(
-                f"on_error must be one of 'raise', 'abstain', or 'fail', got {on_error!r}"
-            )
-        # Candidate-batch mode (rubrics is None)
-        if rubrics is None:
-            target_candidates = candidates if candidates is not None else candidate
-            if target_candidates is None:
-                return []
-            if not isinstance(target_candidates, Sequence) or isinstance(target_candidates, (str, bytes, dict)):
-                target_candidates = [target_candidates]
-            return super().evaluate_batch(target_candidates, on_error=on_error, **kwargs)
-
-        # Rubric-batch mode: evaluating one candidate against multiple rubrics
-        if not isinstance(fail_fast, bool):
-            raise ConfigurationError(f"fail_fast must be a bool, got {fail_fast!r}")
-        if isinstance(rubrics, (str, bytes)):
-            raise ConfigurationError("rubrics must be a sequence of rubric strings, not a single string")
-        for r in rubrics:
-            if not isinstance(r, str) or not r.strip():
-                raise ConfigurationError("Each rubric in rubrics must be a non-empty string")
-        if not rubrics:
-            return []
-        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
-        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
-        _validate_rag_context_and_query(eff_context, eff_query)
-
-        self._ensure_calibrated()
-        nonce = secrets.token_hex(8)
-        results = []
-        for idx in range(len(rubrics)):
-            t0 = time.perf_counter()
-            if on_error == "raise":
-                forward, reverse, was_anchored = self._binary_prompts_with_anchor_flag(
-                    candidate, rubrics, rubric_index=idx, boundary_nonce=nonce, context=eff_context, query=eff_query
-                )
-                try:
-                    top_fwd, top_rev, sidecar_used, sidecar_spec, eff_temp = self._execute_queries(forward, reverse)
-                    verdict = self._verdict_from_logprobs(
-                        top_fwd,
-                        top_rev,
-                        t0,
-                        anchored=was_anchored,
-                        sidecar_used=sidecar_used,
-                        sidecar_spec=sidecar_spec,
-                        effective_temp=eff_temp,
-                    )
-                except UnsupportedLogprobsError as exc:
-                    if self.on_unsupported_logprobs == "escalate":
-                        verdict = self._escalate_unsupported(candidate, str(exc), t0, kwargs)
-                    else:
-                        raise
-            else:
-                try:
-                    forward, reverse, was_anchored = self._binary_prompts_with_anchor_flag(
-                        candidate, rubrics, rubric_index=idx, boundary_nonce=nonce, context=eff_context, query=eff_query
-                    )
-                    top_fwd, top_rev, sidecar_used, sidecar_spec, eff_temp = self._execute_queries(forward, reverse)
-                    verdict = self._verdict_from_logprobs(
-                        top_fwd,
-                        top_rev,
-                        t0,
-                        anchored=was_anchored,
-                        sidecar_used=sidecar_used,
-                        sidecar_spec=sidecar_spec,
-                        effective_temp=eff_temp,
-                    )
-                except UnsupportedLogprobsError as exc:
-                    if self.on_unsupported_logprobs == "escalate":
-                        verdict = self._escalate_unsupported(candidate, str(exc), t0, kwargs)
-                    else:
-                        verdict = _make_batch_error_verdict(self, exc, on_error, t0)
-                except Exception as exc:
-                    verdict = _make_batch_error_verdict(self, exc, on_error, t0)
-            results.append(verdict)
-            if fail_fast and verdict.status == DecisionStatus.FAILED:
-                break
-        return results
-
-    async def aevaluate_batch(  # type: ignore[override]
-        self,
-        candidate: Any = None,
-        rubrics: Sequence[str] | None = None,
-        *,
-        candidates: Sequence[Any] | None = None,
-        fail_fast: bool = False,
-        max_concurrency: int | None = None,
-        on_error: BatchErrorPolicy = "raise",
-        **kwargs: Any,
-    ) -> list[Verdict]:
-        """Async evaluate_batch.
-
-        When rubrics is provided, evaluates the single candidate against rubrics warming
-        the shared prefix first. When rubrics is None, evaluates the batch of candidates.
-        """
-        if on_error not in ("raise", "abstain", "fail"):
-            raise ConfigurationError(
-                f"on_error must be one of 'raise', 'abstain', or 'fail', got {on_error!r}"
-            )
-        if (
-            max_concurrency is not None
-            and (
-                isinstance(max_concurrency, bool)
-                or not isinstance(max_concurrency, int)
-                or max_concurrency < 1
-            )
-        ):
-            raise ConfigurationError(
-                f"max_concurrency must be an integer >= 1 or None, got {max_concurrency!r}"
-            )
-        # Candidate-batch mode (rubrics is None)
-        if rubrics is None:
-            target_candidates = candidates if candidates is not None else candidate
-            if target_candidates is None:
-                return []
-            if not isinstance(target_candidates, Sequence) or isinstance(target_candidates, (str, bytes, dict)):
-                target_candidates = [target_candidates]
-            return await super().aevaluate_batch(
-                target_candidates, max_concurrency=max_concurrency, on_error=on_error, **kwargs
-            )
-
-        # Rubric-batch mode:
-        if not isinstance(fail_fast, bool):
-            raise ConfigurationError(f"fail_fast must be a bool, got {fail_fast!r}")
-        if isinstance(rubrics, (str, bytes)):
-            raise ConfigurationError("rubrics must be a sequence of rubric strings, not a single string")
-        for r in rubrics:
-            if not isinstance(r, str) or not r.strip():
-                raise ConfigurationError("Each rubric in rubrics must be a non-empty string")
-        if not rubrics:
-            return []
-        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
-        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
-        _validate_rag_context_and_query(eff_context, eff_query)
-
-        await self._aensure_calibrated()
-        nonce = secrets.token_hex(8)
-
-        sem_limit = max_concurrency if max_concurrency is not None else 32
-        sem = asyncio.Semaphore(sem_limit)
-
-        async def _eval_single(idx: int) -> Verdict:
-            async with sem:
-                t0 = time.perf_counter()
-                if on_error == "raise":
-                    forward, reverse, was_anchored = self._binary_prompts_with_anchor_flag(
-                        candidate, rubrics, rubric_index=idx, boundary_nonce=nonce, context=eff_context, query=eff_query
-                    )
-                    try:
-                        top_fwd, top_rev, sidecar_used, sidecar_spec, eff_temp = await self._aexecute_queries(forward, reverse)
-                        return self._verdict_from_logprobs(
-                            top_fwd,
-                            top_rev,
-                            t0,
-                            anchored=was_anchored,
-                            sidecar_used=sidecar_used,
-                            sidecar_spec=sidecar_spec,
-                            effective_temp=eff_temp,
-                        )
-                    except UnsupportedLogprobsError as exc:
-                        if self.on_unsupported_logprobs == "escalate":
-                            return self._escalate_unsupported(candidate, str(exc), t0, kwargs)
-                        raise
-                try:
-                    forward, reverse, was_anchored = self._binary_prompts_with_anchor_flag(
-                        candidate, rubrics, rubric_index=idx, boundary_nonce=nonce, context=eff_context, query=eff_query
-                    )
-                    top_fwd, top_rev, sidecar_used, sidecar_spec, eff_temp = await self._aexecute_queries(forward, reverse)
-                    return self._verdict_from_logprobs(
-                        top_fwd,
-                        top_rev,
-                        t0,
-                        anchored=was_anchored,
-                        sidecar_used=sidecar_used,
-                        sidecar_spec=sidecar_spec,
-                        effective_temp=eff_temp,
-                    )
-                except UnsupportedLogprobsError as exc:
-                    if self.on_unsupported_logprobs == "escalate":
-                        return self._escalate_unsupported(candidate, str(exc), t0, kwargs)
-                    return _make_batch_error_verdict(self, exc, on_error, t0)
-                except Exception as exc:
-                    return _make_batch_error_verdict(self, exc, on_error, t0)
-
-        first_verdict = await _eval_single(0)
-        if fail_fast:
-            if first_verdict.status == DecisionStatus.FAILED:
-                return [first_verdict]
-            results = [first_verdict]
-            for idx in range(1, len(rubrics)):
-                verdict = await _eval_single(idx)
-                results.append(verdict)
-                if verdict.status == DecisionStatus.FAILED:
-                    break
-            return results
-        rest_verdicts = await asyncio.gather(*[_eval_single(idx) for idx in range(1, len(rubrics))])
-        return [first_verdict, *rest_verdicts]
+        await aensure_gate_calibrated(self, binary=True)
 
 
 def __getattr__(name: str) -> Any:
@@ -1228,6 +986,7 @@ def __getattr__(name: str) -> Any:
         globals()["MultiRubricGate"] = MultiRubricGate
         return MultiRubricGate
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "ChoiceGate",

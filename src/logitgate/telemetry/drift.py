@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 import statistics
 import threading
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from logitgate.debiasing.softmax import clamped_sigmoid
 from logitgate.exceptions import ConfigurationError
 from logitgate.models import DecisionStatus
 from logitgate.telemetry.models import ErrorPolicy, TelemetryRecord
@@ -18,6 +20,7 @@ from logitgate.telemetry.sinks import (
     TelemetrySink,
     _find_student_and_teacher_traces,
     _handle_sink_error,
+    _resolve_teacher_passed,
     _validate_privacy_and_bounds,
     load_telemetry_records,
 )
@@ -27,6 +30,10 @@ if TYPE_CHECKING:
 
 DriftSeverity = Literal["none", "moderate", "severe"]
 DriftRecommendedAction = Literal["ok", "monitor", "widen_band_or_recalibrate"]
+
+_SEVERE_KS_ALPHA_FACTOR = 0.1
+_SEVERE_DELTA_MULTIPLIER = 1.5
+_SEVERE_DISAGREEMENT_MULTIPLIER = 1.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,20 +154,10 @@ def compute_psi(
     ref_bins = [0] * b_count
     cur_bins = [0] * b_count
 
-    def _bin_index(val: float) -> int:
-        lo, hi = 0, len(raw_edges)
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if val <= raw_edges[mid]:
-                hi = mid
-            else:
-                lo = mid + 1
-        return lo
-
     for v in ref:
-        ref_bins[_bin_index(v)] += 1
+        ref_bins[bisect.bisect_left(raw_edges, v)] += 1
     for v in cur:
-        cur_bins[_bin_index(v)] += 1
+        cur_bins[bisect.bisect_left(raw_edges, v)] += 1
 
     ref_denom = n_ref + b_count * eps_f
     cur_denom = len(cur) + b_count * eps_f
@@ -248,7 +245,7 @@ def _extract_signals(
                     )
             return _extract_from_records(source, label)  # type: ignore[arg-type]
         floats = _validate_float_series(source, label)  # type: ignore[arg-type]
-        probs = [1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z)))) for z in floats]
+        probs = [clamped_sigmoid(z) for z in floats]
         return _ExtractedSignals(
             count=len(floats),
             log_odds=floats,
@@ -295,7 +292,7 @@ def _extract_from_records(records: Sequence[TelemetryRecord], label: str) -> _Ex
                 p_clamped = max(1e-6, min(1.0 - 1e-6, float(prob_val)))
                 lo_val = math.log(p_clamped / (1.0 - p_clamped))
             if prob_val is None and lo_val is not None:
-                prob_val = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, float(lo_val)))))
+                prob_val = clamped_sigmoid(float(lo_val))
             if lo_val is not None and math.isfinite(lo_val):
                 log_odds.append(float(lo_val))
             if prob_val is not None and math.isfinite(prob_val):
@@ -309,16 +306,14 @@ def _extract_from_records(records: Sequence[TelemetryRecord], label: str) -> _Ex
             probs.append(float(rec.probability))
             log_odds.append(math.log(p_c / (1.0 - p_c)))
 
-        t_passed: bool | None = rec.teacher_passed
-        if t_passed is None and teacher_tr is not None:
-            t_passed = teacher_tr.status == DecisionStatus.PASSED
         if (
-            t_passed is not None
-            and student_tr is not None
+            student_tr is not None
+            and teacher_tr is not None
             and student_tr.status in (DecisionStatus.PASSED, DecisionStatus.FAILED)
         ):
+            t_passed = _resolve_teacher_passed(rec, teacher_tr)
             teacher_count += 1
-            if (student_tr.status == DecisionStatus.PASSED) != bool(t_passed):
+            if (student_tr.status == DecisionStatus.PASSED) != t_passed:
                 teacher_disagreements += 1
 
     if not log_odds:
@@ -413,11 +408,15 @@ def detect_telemetry_drift(
         reasons.append(f"psi_log_odds={psi_lo:.4f} >= {psi_moderate:.2f}")
 
     if ks_lo_p <= ks_alpha:
-        _bump("severe" if ks_lo_p <= ks_alpha * 0.1 else "moderate")
+        _bump("severe" if ks_lo_p <= ks_alpha * _SEVERE_KS_ALPHA_FACTOR else "moderate")
         reasons.append(f"ks_log_odds_p={ks_lo_p:.6f} <= {ks_alpha:.4f} (D={ks_lo_d:.4f})")
 
     if abs(esc_delta) >= escalation_delta_threshold:
-        _bump("severe" if abs(esc_delta) >= escalation_delta_threshold * 1.5 else "moderate")
+        _bump(
+            "severe"
+            if abs(esc_delta) >= escalation_delta_threshold * _SEVERE_DELTA_MULTIPLIER
+            else "moderate"
+        )
         reasons.append(
             f"escalation_rate_delta={esc_delta:+.4f} exceeds +/-{escalation_delta_threshold:.2f}"
         )
@@ -433,7 +432,11 @@ def detect_telemetry_drift(
         and cur_sig.teacher_count >= min_teacher_samples
         and disagree_rate >= disagreement_threshold
     ):
-        _bump("severe" if disagree_rate >= disagreement_threshold * 1.5 else "moderate")
+        _bump(
+            "severe"
+            if disagree_rate >= disagreement_threshold * _SEVERE_DISAGREEMENT_MULTIPLIER
+            else "moderate"
+        )
         reasons.append(
             f"teacher_disagreement_rate={disagree_rate:.4f} >= {disagreement_threshold:.2f} "
             f"(n={cur_sig.teacher_count})"

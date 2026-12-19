@@ -10,8 +10,10 @@ Dory is a normalized latent-recurrent language model (nGPT backbone) featuring:
 
 from __future__ import annotations
 
+import logging
 import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -20,6 +22,30 @@ import torch.nn.functional as F
 from torch import nn
 
 EPS = 1e-6
+
+
+@dataclass(frozen=True, slots=True)
+class DoryConfig:
+    """Architecture hyperparameters for NVIDIA-Nemotron-Labs Dory-4B."""
+
+    hidden_size: int = 2560
+    num_heads: int = 16
+    num_kv_heads: int = 4
+    head_dim: int = 256
+    ffn_size: int = 7168
+    init_std: float = 0.0177
+    alpha_init: float = 0.05
+    num_layers: int = 72
+    n_input_layers: int = 16
+    n_recurrent_layers: int = 40
+    n_output_layers: int = 16
+    vocab_size: int = 131072
+    sliding_rope_base: float = 10000.0
+    full_rope_base: float = 10000000.0
+    default_eos_token_ids: tuple[int, ...] = (2, 11)
+
+
+_DEFAULT_DORY_CONFIG = DoryConfig()
 
 
 def justnorm(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
@@ -93,21 +119,26 @@ class DoryRotaryEmbedding(nn.Module):
 class DoryAttention(nn.Module):
     """GQA Attention layer with nGPT qk-norm, output gating, and slerp residual."""
 
-    def __init__(self, layer_idx: int, is_sliding: bool = True) -> None:
+    def __init__(
+        self,
+        layer_idx: int,
+        is_sliding: bool = True,
+        config: DoryConfig = _DEFAULT_DORY_CONFIG,
+    ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
         self.is_sliding = is_sliding
-        self.hidden_size = 2560
-        self.num_heads = 16
-        self.num_kv_heads = 4
-        self.head_dim = 256
-        self.q_size = 16 * 256
-        self.kv_size = 4 * 256
-        self.std = 0.0177
-        self._sqk_factor = (256 ** 0.5) / self.std
-        g0 = 2560 ** 0.5
+        self.hidden_size = config.hidden_size
+        self.num_heads = config.num_heads
+        self.num_kv_heads = config.num_kv_heads
+        self.head_dim = config.head_dim
+        self.q_size = self.num_heads * self.head_dim
+        self.kv_size = self.num_kv_heads * self.head_dim
+        self.std = config.init_std
+        self._sqk_factor = (self.head_dim ** 0.5) / self.std
+        g0 = self.hidden_size ** 0.5
         self._s_gate_factor = (g0 ** 0.5) / self.std
-        self._alpha_scale = 0.05 / self.std
+        self._alpha_scale = config.alpha_init / self.std
 
         self.q_proj = nn.Linear(self.hidden_size, self.q_size, bias=False)
         self.k_proj = nn.Linear(self.hidden_size, self.kv_size, bias=False)
@@ -118,8 +149,8 @@ class DoryAttention(nn.Module):
         self.sqk = nn.Parameter(torch.empty(self.q_size))
         self.s_gate = nn.Parameter(torch.empty(self.q_size))
         self.attn_alpha = nn.Parameter(torch.empty(self.hidden_size))
-        base = 10000.0 if is_sliding else 10000000.0
-        self.rotary = DoryRotaryEmbedding(dim=256, base=base)
+        base = config.sliding_rope_base if is_sliding else config.full_rope_base
+        self.rotary = DoryRotaryEmbedding(dim=self.head_dim, base=base)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         batch, seq_len, _ = x.shape
@@ -157,14 +188,18 @@ class DoryAttention(nn.Module):
 class DoryMLP(nn.Module):
     """SwiGLU MLP layer with nGPT suv scaling and slerp residual."""
 
-    def __init__(self, layer_idx: int) -> None:
+    def __init__(
+        self,
+        layer_idx: int,
+        config: DoryConfig = _DEFAULT_DORY_CONFIG,
+    ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
-        self.hidden_size = 2560
-        self.ffn = 7168
-        self.std = 0.0177
-        self._suv_factor = 2560 ** 0.5
-        self._alpha_scale = 0.05 / self.std
+        self.hidden_size = config.hidden_size
+        self.ffn = config.ffn_size
+        self.std = config.init_std
+        self._suv_factor = self.hidden_size ** 0.5
+        self._alpha_scale = config.alpha_init / self.std
 
         self.gate_proj = nn.Linear(self.hidden_size, self.ffn, bias=False)
         self.up_proj = nn.Linear(self.hidden_size, self.ffn, bias=False)
@@ -195,24 +230,29 @@ class DoryForCausalLM(nn.Module):
     - Loops recurrent layers `num_loops` times per token
     """
 
-    def __init__(self, num_loops: int = 2) -> None:
+    def __init__(
+        self,
+        num_loops: int = 2,
+        config: DoryConfig = _DEFAULT_DORY_CONFIG,
+    ) -> None:
         super().__init__()
+        self.config = config
         self.num_loops = num_loops
-        self.vocab_size = 131072
-        self.hidden_size = 2560
-        self.n_input_layers = 16
-        self.n_recurrent_layers = 40
-        self.n_output_layers = 16
-        self.std = 0.0177
+        self.vocab_size = config.vocab_size
+        self.hidden_size = config.hidden_size
+        self.n_input_layers = config.n_input_layers
+        self.n_recurrent_layers = config.n_recurrent_layers
+        self.n_output_layers = config.n_output_layers
+        self.std = config.init_std
 
         self.embeddings = nn.Embedding(self.vocab_size, self.hidden_size)
         self.layers = nn.ModuleList()
-        for i in range(72):
+        for i in range(config.num_layers):
             if i % 2 == 0:
                 is_full = (i % 8 == 6)
-                self.layers.append(DoryAttention(i, is_sliding=not is_full))
+                self.layers.append(DoryAttention(i, is_sliding=not is_full, config=config))
             else:
-                self.layers.append(DoryMLP(i))
+                self.layers.append(DoryMLP(i, config=config))
 
         self.lm_head = nn.Linear(self.hidden_size, self.vocab_size, bias=False)
         self.logit_scale = nn.Parameter(torch.empty(self.vocab_size))
@@ -267,7 +307,8 @@ class DoryForCausalLM(nn.Module):
         **kwargs: Any,
     ) -> torch.Tensor:
         """Autoregressively generates new tokens."""
-        eos = eos_token_ids or [2, 11]
+        default_eos = getattr(self, "config", _DEFAULT_DORY_CONFIG).default_eos_token_ids
+        eos = eos_token_ids or default_eos
         curr = input_ids
         for _ in range(max_new_tokens):
             logits = self.forward(curr, num_loops=num_loops)
@@ -304,7 +345,7 @@ def load_dory_model(
         state_dict["lm_head.weight"] = f.get_tensor("lm_head.weight")
         state_dict["logit_scale"] = f.get_tensor("lm_head.logit_scale")
 
-        for i in range(72):
+        for i in range(_DEFAULT_DORY_CONFIG.num_layers):
             prefix = f"backbone.layers.{i}."
             if i % 2 == 0:
                 state_dict[f"layers.{i}.attn_alpha"] = f.get_tensor(prefix + "attn_alpha")
@@ -327,8 +368,6 @@ def load_dory_model(
     moved_model: DoryForCausalLM = model.to(device)
     moved_model.eval()
     elapsed = time.perf_counter() - t0
-    import logging
-
     logging.getLogger(__name__).info(
         "Loaded Dory model (%d loops) onto %s in %.2fs", num_loops, device, elapsed
     )

@@ -43,6 +43,7 @@ from logitgate.backends.base import (
     resolve_generative_backend,
     resolve_logit_backend,
 )
+from logitgate.debiasing.softmax import compute_auroc, compute_brier_score
 from logitgate.gates.base import BaseGate, EscalationPolicy
 from logitgate.gates.judge_gate import JudgeGate
 from logitgate.gates.logit_gate import LogitGate
@@ -153,12 +154,14 @@ BUILTIN_CASES: tuple[BenchmarkCase, ...] = (
 )
 
 
-class _MeteredBackend(LogitBackend, GenerativeBackend):
-    """Counts forward passes and generation calls without changing backend behavior."""
+class _MeteredBase:
+    """Shared forwarding, lifecycle, and call-counter mixin for metered backends."""
 
-    def __init__(self, inner: LogitBackend, *, require_generative: bool = True) -> None:
-        if require_generative and not isinstance(inner, GenerativeBackend):
-            raise TypeError(f"Benchmarking the judge requires a generative backend, got {inner!r}")
+    inner: Any
+    logit_calls: int
+    generate_calls: int
+
+    def _init_metered(self, inner: Any) -> None:
         self.inner = inner
         self.logit_calls = 0
         self.generate_calls = 0
@@ -170,6 +173,23 @@ class _MeteredBackend(LogitBackend, GenerativeBackend):
 
     def __repr__(self) -> str:
         return repr(self.inner)
+
+    def close(self) -> None:
+        self.inner.close()
+
+    async def aclose(self) -> None:
+        await self.inner.aclose()
+
+
+class _MeteredBackend(_MeteredBase, LogitBackend, GenerativeBackend):
+    """Counts forward passes and generation calls without changing backend behavior."""
+
+    inner: LogitBackend
+
+    def __init__(self, inner: LogitBackend, *, require_generative: bool = True) -> None:
+        if require_generative and not isinstance(inner, GenerativeBackend):
+            raise TypeError(f"Benchmarking the judge requires a generative backend, got {inner!r}")
+        self._init_metered(inner)
 
     def query_top_logprobs(
         self, prompt: str, top_k: int = 10, allowed_tokens: list[str] | None = None, **kwargs: Any
@@ -195,30 +215,16 @@ class _MeteredBackend(LogitBackend, GenerativeBackend):
         self.generate_calls += 1
         return await self.inner.agenerate(prompt, max_tokens=max_tokens, **kwargs)
 
-    def close(self) -> None:
-        self.inner.close()
 
-    async def aclose(self) -> None:
-        await self.inner.aclose()
-
-
-class _MeteredGenerativeBackend(GenerativeBackend):
+class _MeteredGenerativeBackend(_MeteredBase, GenerativeBackend):
     """Meters generation calls on pure GenerativeBackend instances without exposing LogitBackend."""
+
+    inner: GenerativeBackend
 
     def __init__(self, inner: GenerativeBackend) -> None:
         if not isinstance(inner, GenerativeBackend):
             raise TypeError(f"Benchmarking the judge requires a generative backend, got {inner!r}")
-        self.inner = inner
-        self.logit_calls = 0
-        self.generate_calls = 0
-
-    def __getattr__(self, item: str) -> Any:
-        if item == "inner":
-            raise AttributeError(item)
-        return getattr(self.inner, item)
-
-    def __repr__(self) -> str:
-        return repr(self.inner)
+        self._init_metered(inner)
 
     def generate(self, prompt: str, max_tokens: int | None = None, **kwargs: Any) -> tuple[str, int]:
         self.generate_calls += 1
@@ -227,12 +233,6 @@ class _MeteredGenerativeBackend(GenerativeBackend):
     async def agenerate(self, prompt: str, max_tokens: int | None = None, **kwargs: Any) -> tuple[str, int]:
         self.generate_calls += 1
         return await self.inner.agenerate(prompt, max_tokens=max_tokens, **kwargs)
-
-    def close(self) -> None:
-        self.inner.close()
-
-    async def aclose(self) -> None:
-        await self.inner.aclose()
 
 
 def _percentile(values: Sequence[float], pct: float) -> float:
@@ -419,7 +419,7 @@ def compute_calibration_metrics(
     n = len(clean_probs)
 
     # 1. Brier score
-    brier = statistics.fmean((p - (1.0 if y else 0.0)) ** 2 for p, y in zip(clean_probs, clean_labels, strict=True))
+    brier = compute_brier_score(clean_probs, clean_labels)
 
     # 2. Equal-width ECE
     bin_p: list[list[float]] = [[] for _ in range(n_bins)]
@@ -436,24 +436,7 @@ def compute_calibration_metrics(
             ece += weight * abs(statistics.fmean(bp) - statistics.fmean(by))
 
     # 3. Exact tie-aware AUROC
-    n_pos = sum(1 for y in clean_labels if y)
-    n_neg = n - n_pos
-    if n_pos == 0 or n_neg == 0:
-        auroc: float | None = None
-    else:
-        paired = sorted(zip(clean_probs, clean_labels, strict=True), key=lambda xy: xy[0])
-        rank_sum_pos = 0.0
-        i = 0
-        while i < n:
-            j = i + 1
-            while j < n and paired[j][0] == paired[i][0]:
-                j += 1
-            avg_rank = 0.5 * ((i + 1) + j)
-            pos_in_tie = sum(1 for k in range(i, j) if paired[k][1])
-            rank_sum_pos += pos_in_tie * avg_rank
-            i = j
-        u_stat = rank_sum_pos - 0.5 * n_pos * (n_pos + 1)
-        auroc = u_stat / (n_pos * n_neg)
+    auroc = compute_auroc(clean_probs, clean_labels)
 
     # 4. AURC (Area Under Selective Risk-Coverage Curve)
     indexed = list(enumerate(zip(clean_probs, clean_labels, strict=True)))
@@ -587,73 +570,52 @@ def _prewarm_calibration_if_needed(target_backend: Any, model_name: str | None) 
         auto_calibrate_backend(target_backend, model_key=model_name, save_cache=True)
 
 
-def run_benchmark(
-    cases: Sequence[BenchmarkCase],
+@dataclass(slots=True)
+class _ResolvedBenchmarkBackends:
+    """Owns resolved Tier-1 and Tier-2 benchmark backends and their metered wrappers."""
+
+    resolved: Any
+    owns_backend: bool
+    metered: _MeteredBackend | None
+    effective_model: str | None
+    resolved_judge: Any
+    owns_judge_backend: bool
+    metered_judge: _MeteredBackend | _MeteredGenerativeBackend | None
+    effective_judge_model: str | None
+    effective_think: bool | None
+    judge_profile: CalibrationProfile | None
+
+    def counts(self) -> tuple[int, int]:
+        l_calls = self.metered.logit_calls if self.metered is not None else 0
+        g_calls = self.metered.generate_calls if self.metered is not None else 0
+        if self.metered_judge is not None and self.metered_judge is not self.metered:
+            l_calls += self.metered_judge.logit_calls
+            g_calls += self.metered_judge.generate_calls
+        return l_calls, g_calls
+
+    def close(self) -> None:
+        if (
+            self.owns_judge_backend
+            and self.resolved_judge is not None
+            and self.resolved_judge is not self.resolved
+        ):
+            self.resolved_judge.close()
+        if self.owns_backend and self.resolved is not None:
+            self.resolved.close()
+
+
+def _resolve_benchmark_backends(
     *,
-    backend: str | LogitBackend | None = None,
-    model: str | None = None,
-    judge_backend: str | GenerativeBackend | None = None,
-    judge_model: str | None = None,
-    modes: Sequence[str] = MODES,
-    repeat: int = 1,
-    warmup: int = 1,
-    judge_max_tokens: int | None = None,
-    judge_think: bool = False,
-    cascade_trigger: EscalationPolicy = "on_ambiguous_only",
-    profile: CalibrationProfile | str | Path | None = None,
-    distillation_bundle: Any = None,
-    cache: Any = False,
-    dataset_label: str = "builtin",
-    progress: Callable[[str], None] | None = None,
-) -> BenchmarkReport:
-    """Runs each mode over every case ``repeat`` times and collects per-call measurements.
-
-    Args:
-        cases: Sequence of labeled benchmark cases to evaluate.
-        backend: Tier-1 backend instance or URI specifier.
-        model: Model override for Tier-1 logit gates.
-        judge_backend: Optional separate Tier-2 backend instance or URI specifier.
-        judge_model: Optional separate Tier-2 model override.
-        modes: Subset of ``("judge", "logit", "cascade")`` to run.
-        repeat: Number of measured passes per mode (>= 1).
-        warmup: Number of untimed warmup evaluations before each mode (>= 0).
-        judge_max_tokens: Optional generation token limit for ``JudgeGate`` (>= 1).
-        judge_think: Whether to enable reasoning tokens on Ollama judges.
-        cascade_trigger: Escalation policy for the ``cascade`` mode.
-        profile: Optional `CalibrationProfile` (or path to JSON) applied to ``LogitGate``.
-        dataset_label: Human-readable label recorded in report metadata.
-        progress: Optional callback invoked after each timed case evaluation.
-
-    Raises:
-        ValueError: If parameters are out of valid bounds.
-        TypeError: If a requested generative mode lacks a ``GenerativeBackend``.
-    """
-    from logitgate.cache import VerdictCache, resolve_verdict_cache
-    from logitgate.calibration.profile import resolve_calibration_profile
-
-    if not cases:
-        raise ValueError("Benchmark needs at least one case")
-    if not modes:
-        raise ValueError(f"Benchmark needs at least one mode; choose from {list(MODES)}")
-    unknown = [m for m in modes if m not in MODES]
-    if unknown:
-        raise ValueError(f"Unknown benchmark modes {unknown}; choose from {list(MODES)}")
-    if isinstance(repeat, bool) or repeat < 1 or isinstance(warmup, bool) or warmup < 0:
-        raise ValueError("repeat must be >= 1 and warmup >= 0")
-    if judge_max_tokens is not None and (isinstance(judge_max_tokens, bool) or judge_max_tokens < 1):
-        raise ValueError(f"judge_max_tokens must be >= 1, got {judge_max_tokens!r}")
-
-    from logitgate.distill.bundle import resolve_distillation_bundle
-
-    resolved_profile = resolve_calibration_profile(profile)
-    resolved_bundle = resolve_distillation_bundle(distillation_bundle)
-    owns_cache = not isinstance(cache, VerdictCache) and cache not in (None, False)
-    resolved_cache = (
-        VerdictCache()
-        if cache is True
-        else resolve_verdict_cache(cache)
-    )
-    owns_cache = owns_cache or (cache is True)
+    backend: str | LogitBackend | None,
+    model: str | None,
+    judge_backend: str | GenerativeBackend | None,
+    judge_model: str | None,
+    modes: Sequence[str],
+    judge_think: bool,
+    resolved_profile: CalibrationProfile | None,
+    resolved_bundle: Any,
+) -> _ResolvedBenchmarkBackends:
+    """Resolves, prewarms, and wraps Tier-1 and Tier-2 backends for a benchmark run."""
     needs_logit = any(m in ("logit", "cascade") for m in modes)
     needs_generative = any(m in ("judge", "cascade") for m in modes)
 
@@ -661,11 +623,14 @@ def run_benchmark(
     resolved: Any = None
     owns_judge_backend = False
     resolved_judge: Any = None
+
     try:
         if needs_logit:
             owns_backend = not isinstance(backend, LogitBackend)
             resolved = resolve_logit_backend(backend, model=model)
-            effective_model = model or getattr(resolved, "model", None) or getattr(resolved, "model_name", None)
+            effective_model = (
+                model or getattr(resolved, "model", None) or getattr(resolved, "model_name", None)
+            )
             if resolved_profile is None and (
                 resolved_bundle is None or resolved_bundle.meta_calibrator is None
             ):
@@ -714,7 +679,9 @@ def run_benchmark(
                 resolved_judge = resolved
 
             if not isinstance(resolved_judge, GenerativeBackend):
-                raise TypeError(f"Benchmarking the judge requires a generative backend, got {resolved_judge!r}")
+                raise TypeError(
+                    f"Benchmarking the judge requires a generative backend, got {resolved_judge!r}"
+                )
             effective_judge_model = (
                 judge_model
                 or getattr(resolved_judge, "model", None)
@@ -741,127 +708,197 @@ def run_benchmark(
         # Only Ollama understands `think`; OpenAI-compatible servers may reject unknown fields.
         from logitgate.backends.ollama import OllamaBackend
 
-        effective_think = judge_think if isinstance(resolved_judge, (OllamaBackend, StubBackend)) else None
-        judge_profile = resolved_profile if (resolved_judge is resolved and resolved_profile is not None) else None
-
-        def _counts() -> tuple[int, int]:
-            l_calls = metered.logit_calls if metered is not None else 0
-            g_calls = metered.generate_calls if metered is not None else 0
-            if metered_judge is not None and metered_judge is not metered:
-                l_calls += metered_judge.logit_calls
-                g_calls += metered_judge.generate_calls
-            return l_calls, g_calls
-
-        def build(mode: str, rubric: str) -> BaseGate:
-            if mode == "judge":
-                return JudgeGate(
-                    rubric=rubric,
-                    backend=metered_judge,
-                    model=effective_judge_model,
-                    trigger="always",
-                    max_tokens=judge_max_tokens,
-                    think=effective_think,
-                    profile=judge_profile,
-                    cache=resolved_cache,
-                )
-            logit = LogitGate(
-                rubric=rubric,
-                backend=metered,
-                model=effective_model,
-                save_on_fail=False,
-                profile=resolved_profile,
-                distillation_bundle=resolved_bundle,
-                cache=resolved_cache if mode == "logit" else False,
-            )
-            if mode == "logit":
-                return logit
-            judge = JudgeGate(
-                rubric=None,
-                backend=metered_judge,
-                model=effective_judge_model,
-                trigger=cascade_trigger,
-                max_tokens=judge_max_tokens,
-                think=effective_think,
-                profile=judge_profile,
-                cache=False,
-            )
-            from logitgate.cascade import Cascade
-
-            return Cascade([logit, judge], cache=resolved_cache)
-
-        stats = {mode: ModeStats(mode) for mode in modes}
-        cache_summary: dict[str, Any] | None = None
-        for mode in modes:
-            seen_rubrics: set[str] = set()
-            if cases:
-                for w_idx in range(warmup):
-                    w_case = cases[w_idx % len(cases)]
-                    seen_rubrics.add(w_case.rubric)
-                    build(mode, w_case.rubric).evaluate(
-                        w_case.candidate,
-                        save_on_fail=False,
-                        _suppress_telemetry=True,
-                        _bypass_cache=True,
-                    )
-            for rep in range(repeat):
-                for idx, case in enumerate(cases):
-                    gate = build(mode, case.rubric)
-                    logit_before, gen_before = _counts()
-                    t0 = time.perf_counter()
-                    verdict = gate.evaluate(case.candidate, save_on_fail=False)
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    logit_after, gen_after = _counts()
-                    generate_calls = gen_after - gen_before
-
-                    s = stats[mode]
-                    s.latencies_ms.append(elapsed_ms)
-                    s.generated_tokens.append(verdict.total_tokens_generated)
-                    s.llm_calls.append((logit_after - logit_before) + generate_calls)
-                    s.correct.append(verdict.passed == case.expected)
-                    s.ambiguous.append(verdict.status == DecisionStatus.AMBIGUOUS)
-                    s.judge_skipped.append(generate_calls == 0)
-                    s.probabilities.append(verdict.probability)
-                    s.labels.append(bool(case.expected))
-                    if case.rubric not in seen_rubrics:
-                        s.cold_latencies_ms.append(elapsed_ms)
-                        seen_rubrics.add(case.rubric)
-                    else:
-                        s.warm_latencies_ms.append(elapsed_ms)
-                    if progress is not None:
-                        progress(f"{mode:<8} rep {rep + 1}/{repeat} case {idx + 1}/{len(cases)} {elapsed_ms:9.1f} ms")
-        if isinstance(resolved_cache, VerdictCache):
-            cache_summary = resolved_cache.stats().to_dict()
-    finally:
-        if owns_cache and isinstance(resolved_cache, VerdictCache):
-            resolved_cache.close()
+        effective_think = (
+            judge_think if isinstance(resolved_judge, (OllamaBackend, StubBackend)) else None
+        )
+        judge_profile = (
+            resolved_profile
+            if (resolved_judge is resolved and resolved_profile is not None)
+            else None
+        )
+        return _ResolvedBenchmarkBackends(
+            resolved=resolved,
+            owns_backend=owns_backend,
+            metered=metered,
+            effective_model=effective_model,
+            resolved_judge=resolved_judge,
+            owns_judge_backend=owns_judge_backend,
+            metered_judge=metered_judge,
+            effective_judge_model=effective_judge_model,
+            effective_think=effective_think,
+            judge_profile=judge_profile,
+        )
+    except BaseException:
         if owns_judge_backend and resolved_judge is not None and resolved_judge is not resolved:
             resolved_judge.close()
         if owns_backend and resolved is not None:
             resolved.close()
+        raise
 
+
+def _build_benchmark_gate(
+    mode: str,
+    rubric: str,
+    *,
+    backends: _ResolvedBenchmarkBackends,
+    judge_max_tokens: int | None,
+    cascade_trigger: EscalationPolicy,
+    resolved_profile: CalibrationProfile | None,
+    resolved_bundle: Any,
+    resolved_cache: Any,
+) -> BaseGate:
+    """Constructs the gate or cascade under test for a single benchmark mode and rubric."""
+    if mode == "judge":
+        return JudgeGate(
+            rubric=rubric,
+            backend=backends.metered_judge,
+            model=backends.effective_judge_model,
+            trigger="always",
+            max_tokens=judge_max_tokens,
+            think=backends.effective_think,
+            profile=backends.judge_profile,
+            cache=resolved_cache,
+        )
+    logit = LogitGate(
+        rubric=rubric,
+        backend=backends.metered,
+        model=backends.effective_model,
+        save_on_fail=False,
+        profile=resolved_profile,
+        distillation_bundle=resolved_bundle,
+        cache=resolved_cache if mode == "logit" else False,
+    )
+    if mode == "logit":
+        return logit
+    judge = JudgeGate(
+        rubric=None,
+        backend=backends.metered_judge,
+        model=backends.effective_judge_model,
+        trigger=cascade_trigger,
+        max_tokens=judge_max_tokens,
+        think=backends.effective_think,
+        profile=backends.judge_profile,
+        cache=False,
+    )
+    from logitgate.cascade import Cascade
+
+    return Cascade([logit, judge], cache=resolved_cache)
+
+
+def _evaluate_mode(
+    mode: str,
+    cases: Sequence[BenchmarkCase],
+    *,
+    backends: _ResolvedBenchmarkBackends,
+    repeat: int,
+    warmup: int,
+    judge_max_tokens: int | None,
+    cascade_trigger: EscalationPolicy,
+    resolved_profile: CalibrationProfile | None,
+    resolved_bundle: Any,
+    resolved_cache: Any,
+    progress: Callable[[str], None] | None,
+) -> ModeStats:
+    """Runs warmup and measured passes for one benchmark mode, returning its `ModeStats`."""
+    stats = ModeStats(mode)
+    seen_rubrics: set[str] = set()
+
+    for w_idx in range(warmup):
+        w_case = cases[w_idx % len(cases)]
+        seen_rubrics.add(w_case.rubric)
+        _build_benchmark_gate(
+            mode,
+            w_case.rubric,
+            backends=backends,
+            judge_max_tokens=judge_max_tokens,
+            cascade_trigger=cascade_trigger,
+            resolved_profile=resolved_profile,
+            resolved_bundle=resolved_bundle,
+            resolved_cache=resolved_cache,
+        ).evaluate(
+            w_case.candidate,
+            save_on_fail=False,
+            _suppress_telemetry=True,
+            _bypass_cache=True,
+        )
+
+    for rep in range(repeat):
+        for idx, case in enumerate(cases):
+            gate = _build_benchmark_gate(
+                mode,
+                case.rubric,
+                backends=backends,
+                judge_max_tokens=judge_max_tokens,
+                cascade_trigger=cascade_trigger,
+                resolved_profile=resolved_profile,
+                resolved_bundle=resolved_bundle,
+                resolved_cache=resolved_cache,
+            )
+            logit_before, gen_before = backends.counts()
+            t0 = time.perf_counter()
+            verdict = gate.evaluate(case.candidate, save_on_fail=False)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            logit_after, gen_after = backends.counts()
+            generate_calls = gen_after - gen_before
+
+            stats.latencies_ms.append(elapsed_ms)
+            stats.generated_tokens.append(verdict.total_tokens_generated)
+            stats.llm_calls.append((logit_after - logit_before) + generate_calls)
+            stats.correct.append(verdict.passed == case.expected)
+            stats.ambiguous.append(verdict.status == DecisionStatus.AMBIGUOUS)
+            stats.judge_skipped.append(generate_calls == 0)
+            stats.probabilities.append(verdict.probability)
+            stats.labels.append(bool(case.expected))
+            if case.rubric not in seen_rubrics:
+                stats.cold_latencies_ms.append(elapsed_ms)
+                seen_rubrics.add(case.rubric)
+            else:
+                stats.warm_latencies_ms.append(elapsed_ms)
+            if progress is not None:
+                progress(
+                    f"{mode:<8} rep {rep + 1}/{repeat} case {idx + 1}/{len(cases)} {elapsed_ms:9.1f} ms"
+                )
+    return stats
+
+
+def _build_benchmark_metadata(
+    cases: Sequence[BenchmarkCase],
+    *,
+    backends: _ResolvedBenchmarkBackends,
+    dataset_label: str,
+    repeat: int,
+    warmup: int,
+    judge_max_tokens: int | None,
+    cascade_trigger: EscalationPolicy,
+    resolved_profile: CalibrationProfile | None,
+    cache_summary: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Builds the reproducible metadata header recorded alongside benchmark results."""
     from logitgate import __version__
 
-    primary_backend = resolved if resolved is not None else resolved_judge
+    primary_backend = backends.resolved if backends.resolved is not None else backends.resolved_judge
     digest = hashlib.sha256(
         json.dumps([(c.rubric, c.candidate, c.expected) for c in cases]).encode()
     ).hexdigest()[:12]
     backend_spec = infer_backend_spec(primary_backend)
-    judge_backend_spec = infer_backend_spec(resolved_judge if resolved_judge is not None else primary_backend)
+    judge_backend_spec = infer_backend_spec(
+        backends.resolved_judge if backends.resolved_judge is not None else primary_backend
+    )
     metadata: dict[str, Any] = {
         "logitgate_version": __version__,
         "python": platform.python_version(),
         "platform": platform.platform(),
         "backend": backend_spec,
-        "model": effective_model,
+        "model": backends.effective_model,
         "judge_backend": judge_backend_spec,
-        "judge_model": effective_judge_model,
-        "is_stub": (resolved is None or isinstance(resolved, StubBackend))
-        and (resolved_judge is None or isinstance(resolved_judge, StubBackend)),
+        "judge_model": backends.effective_judge_model,
+        "is_stub": (backends.resolved is None or isinstance(backends.resolved, StubBackend))
+        and (backends.resolved_judge is None or isinstance(backends.resolved_judge, StubBackend)),
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "dataset": {"source": dataset_label, "cases": len(cases), "sha256_12": digest},
         "repeat": repeat,
         "warmup": warmup,
-        "judge_think": effective_think,
+        "judge_think": backends.effective_think,
         "judge_max_tokens": judge_max_tokens,
         "cascade_trigger": cascade_trigger,
     }
@@ -875,6 +912,121 @@ def run_benchmark(
         }
     if cache_summary is not None:
         metadata["cache"] = cache_summary
+    return metadata
+
+
+def run_benchmark(
+    cases: Sequence[BenchmarkCase],
+    *,
+    backend: str | LogitBackend | None = None,
+    model: str | None = None,
+    judge_backend: str | GenerativeBackend | None = None,
+    judge_model: str | None = None,
+    modes: Sequence[str] = MODES,
+    repeat: int = 1,
+    warmup: int = 1,
+    judge_max_tokens: int | None = None,
+    judge_think: bool = False,
+    cascade_trigger: EscalationPolicy = "on_ambiguous_only",
+    profile: CalibrationProfile | str | Path | None = None,
+    distillation_bundle: Any = None,
+    cache: Any = False,
+    dataset_label: str = "builtin",
+    progress: Callable[[str], None] | None = None,
+) -> BenchmarkReport:
+    """Runs each mode over every case ``repeat`` times and collects per-call measurements.
+
+    Args:
+        cases: Sequence of labeled benchmark cases to evaluate.
+        backend: Tier-1 backend instance or URI specifier.
+        model: Model override for Tier-1 logit gates.
+        judge_backend: Optional separate Tier-2 backend instance or URI specifier.
+        judge_model: Optional separate Tier-2 model override.
+        modes: Subset of ``("judge", "logit", "cascade")`` to run.
+        repeat: Number of measured passes per mode (>= 1).
+        warmup: Number of untimed warmup evaluations before each mode (>= 0).
+        judge_max_tokens: Optional generation token limit for ``JudgeGate`` (>= 1).
+        judge_think: Whether to enable reasoning tokens on Ollama judges.
+        cascade_trigger: Escalation policy for the ``cascade`` mode.
+        profile: Optional `CalibrationProfile` (or path to JSON) applied to ``LogitGate``.
+        dataset_label: Human-readable label recorded in report metadata.
+        progress: Optional callback invoked after each timed case evaluation.
+
+    Raises:
+        ValueError: If parameters are out of valid bounds.
+        TypeError: If a requested generative mode lacks a ``GenerativeBackend``.
+    """
+    from logitgate.cache import VerdictCache, resolve_verdict_cache
+    from logitgate.calibration.profile import resolve_calibration_profile
+    from logitgate.distill.bundle import resolve_distillation_bundle
+
+    if not cases:
+        raise ValueError("Benchmark needs at least one case")
+    if not modes:
+        raise ValueError(f"Benchmark needs at least one mode; choose from {list(MODES)}")
+    unknown = [m for m in modes if m not in MODES]
+    if unknown:
+        raise ValueError(f"Unknown benchmark modes {unknown}; choose from {list(MODES)}")
+    if isinstance(repeat, bool) or repeat < 1 or isinstance(warmup, bool) or warmup < 0:
+        raise ValueError("repeat must be >= 1 and warmup >= 0")
+    if judge_max_tokens is not None and (isinstance(judge_max_tokens, bool) or judge_max_tokens < 1):
+        raise ValueError(f"judge_max_tokens must be >= 1, got {judge_max_tokens!r}")
+
+    resolved_profile = resolve_calibration_profile(profile)
+    resolved_bundle = resolve_distillation_bundle(distillation_bundle)
+    owns_cache = (not isinstance(cache, VerdictCache) and cache not in (None, False)) or (
+        cache is True
+    )
+    resolved_cache = VerdictCache() if cache is True else resolve_verdict_cache(cache)
+
+    backends: _ResolvedBenchmarkBackends | None = None
+    cache_summary: dict[str, Any] | None = None
+    try:
+        backends = _resolve_benchmark_backends(
+            backend=backend,
+            model=model,
+            judge_backend=judge_backend,
+            judge_model=judge_model,
+            modes=modes,
+            judge_think=judge_think,
+            resolved_profile=resolved_profile,
+            resolved_bundle=resolved_bundle,
+        )
+        stats = {
+            mode: _evaluate_mode(
+                mode,
+                cases,
+                backends=backends,
+                repeat=repeat,
+                warmup=warmup,
+                judge_max_tokens=judge_max_tokens,
+                cascade_trigger=cascade_trigger,
+                resolved_profile=resolved_profile,
+                resolved_bundle=resolved_bundle,
+                resolved_cache=resolved_cache,
+                progress=progress,
+            )
+            for mode in modes
+        }
+        if isinstance(resolved_cache, VerdictCache):
+            cache_summary = resolved_cache.stats().to_dict()
+    finally:
+        if owns_cache and isinstance(resolved_cache, VerdictCache):
+            resolved_cache.close()
+        if backends is not None:
+            backends.close()
+
+    metadata = _build_benchmark_metadata(
+        cases,
+        backends=backends,
+        dataset_label=dataset_label,
+        repeat=repeat,
+        warmup=warmup,
+        judge_max_tokens=judge_max_tokens,
+        cascade_trigger=cascade_trigger,
+        resolved_profile=resolved_profile,
+        cache_summary=cache_summary,
+    )
     return BenchmarkReport(metadata=metadata, modes=stats)
 
 
@@ -882,8 +1034,11 @@ def format_report(report: BenchmarkReport) -> str:
     """Renders a fixed-width table that pastes cleanly into issues and PR descriptions."""
     from logitgate.cli import sanitize_terminal_text
 
-    meta = report.metadata
-    rows = [s.summary() for s in report.modes.values()]
+    report_dict = report.to_dict()
+    meta = report_dict["metadata"]
+    modes_dict: dict[str, dict[str, Any]] = report_dict["modes"]
+    comparisons: dict[str, dict[str, Any]] = report_dict.get("comparisons", {})
+    rows = list(modes_dict.values())
     safe_backend = sanitize_terminal_text(str(meta.get("backend") or ""))
     safe_model = sanitize_terminal_text(str(meta.get("model") or ""))
     judge_backend_meta = meta.get("judge_backend")
@@ -947,18 +1102,14 @@ def format_report(report: BenchmarkReport) -> str:
         lines.append("")
         lines.extend(cal_lines)
 
-    judge = report.modes.get("judge")
-    if judge is not None:
-        base = judge.summary()
+    base = modes_dict.get("judge")
+    if base is not None:
         comp_lines: list[str] = []
         for r in rows:
             if r["mode"] == "judge":
                 continue
-            m_stats = report.modes.get(r["mode"])
-            mcn_suffix = ""
-            if m_stats and len(m_stats.correct) == len(judge.correct) > 0:
-                mcn = mcnemar_exact_test(m_stats.correct, judge.correct)
-                mcn_suffix = f", McNemar p={mcn['p_value']:.4f}"
+            comp = comparisons.get(f"{r['mode']}_vs_judge")
+            mcn_suffix = f", McNemar p={comp['p_value']:.4f}" if comp is not None else ""
             if not meta["is_stub"] and r["mean_ms"] > 0:
                 speedup = base["mean_ms"] / r["mean_ms"]
                 tokens = base["generated_tokens_per_case"]

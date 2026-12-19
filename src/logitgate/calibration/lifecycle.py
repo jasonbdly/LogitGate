@@ -8,6 +8,7 @@ import weakref
 from typing import TYPE_CHECKING, Any, Literal
 
 from logitgate.backends.base import LogitBackend, StubBackend
+from logitgate.calibration import temperature as _temperature
 from logitgate.config import (
     LogitGateDefaults,
     is_temperature_configured,
@@ -77,12 +78,10 @@ _ASYNC_CAL_LOCKS: weakref.WeakKeyDictionary[
 
 
 def _cal_lock_key(model_name: str) -> tuple[str, str]:
-    from logitgate.debiasing.permutation import (
-        _cache_key_for_path,
-        get_calibration_cache_path,
+    return (
+        _temperature._cache_key_for_path(_temperature.get_calibration_cache_path()),
+        model_name.strip().lower(),
     )
-
-    return _cache_key_for_path(get_calibration_cache_path()), model_name.strip().lower()
 
 
 def _get_sync_cal_lock(key: tuple[str, str]) -> threading.Lock:
@@ -117,35 +116,12 @@ def _resolve_logit_temperature(
 ) -> float:
     """Resolves logit temperature from explicit value, 'auto', global config, or model calibration."""
     if logit_temperature == "auto":
-        from logitgate.debiasing.permutation import (
-            auto_calibrate_backend,
-            get_model_temperature,
-            has_known_or_cached_temperature,
-        )
-
-        if has_known_or_cached_temperature(effective_model, binary=binary):
-            temp = get_model_temperature(effective_model, binary=binary)
-        elif effective_model not in ("default", "stub", None, ""):
+        if effective_model in ("default", "stub", None, ""):
+            effective_temp = 1.0
+        else:
             if not isinstance(effective_model, str):
                 raise TypeError(f"expected effective_model to be a str, got {type(effective_model)}")
-            cal_lock = _get_sync_cal_lock(_cal_lock_key(effective_model))
-            with cal_lock:
-                if has_known_or_cached_temperature(effective_model, binary=binary):
-                    temp = get_model_temperature(effective_model, binary=binary)
-                else:
-                    cal_res = auto_calibrate_backend(
-                        backend,
-                        model_key=effective_model,
-                        strict_cache_io=False,
-                    )
-                    temp = (
-                        cal_res.optimal_temperature
-                        if binary
-                        else (cal_res.multiclass_temperature or cal_res.optimal_temperature)
-                    )
-        else:
-            temp = 1.0
-        effective_temp = temp
+            effective_temp = _lazy_calibrate_sync(effective_model, backend, binary=binary)
     elif logit_temperature is not None:
         if isinstance(logit_temperature, bool) or not isinstance(logit_temperature, (int, float)):
             raise ConfigurationError(f"logit_temperature must be a positive float, got {logit_temperature!r}")
@@ -154,12 +130,10 @@ def _resolve_logit_temperature(
         except (TypeError, ValueError) as exc:
             raise ConfigurationError(f"logit_temperature must be a positive float, got {logit_temperature!r}") from exc
     else:
-        from logitgate.debiasing.permutation import get_model_temperature
-
         if is_temperature_configured():
             effective_temp = LogitGateDefaults.logit_temperature
         else:
-            effective_temp = get_model_temperature(effective_model, binary=binary)
+            effective_temp = _temperature.get_model_temperature(effective_model, binary=binary)
 
     if not math.isfinite(effective_temp) or effective_temp <= 0.0:
         raise ConfigurationError(f"logit_temperature must be positive, got {effective_temp}")
@@ -185,40 +159,26 @@ def _should_lazy_auto_calibrate(
     inner = getattr(backend, "inner", backend)
     if isinstance(inner, StubBackend):
         return False
-    from logitgate.debiasing.permutation import has_known_or_cached_temperature
-
-    return not has_known_or_cached_temperature(effective_model, binary=binary)
+    return not _temperature.has_known_or_cached_temperature(effective_model, binary=binary)
 
 
 def _lazy_calibrate_sync(model_name: str, backend: LogitBackend, *, binary: bool) -> float:
-    from logitgate.debiasing.permutation import (
-        auto_calibrate_backend,
-        get_model_temperature,
-        has_known_or_cached_temperature,
-    )
-
-    if has_known_or_cached_temperature(model_name, binary=binary):
-        return get_model_temperature(model_name, binary=binary)
+    if _temperature.has_known_or_cached_temperature(model_name, binary=binary):
+        return _temperature.get_model_temperature(model_name, binary=binary)
     with _get_sync_cal_lock(_cal_lock_key(model_name)):
-        if has_known_or_cached_temperature(model_name, binary=binary):
-            return get_model_temperature(model_name, binary=binary)
-        cal = auto_calibrate_backend(backend, model_key=model_name, strict_cache_io=False)
+        if _temperature.has_known_or_cached_temperature(model_name, binary=binary):
+            return _temperature.get_model_temperature(model_name, binary=binary)
+        cal = _temperature.auto_calibrate_backend(backend, model_key=model_name, strict_cache_io=False)
         return cal.optimal_temperature if binary else (cal.multiclass_temperature or cal.optimal_temperature)
 
 
 async def _lazy_calibrate_async(model_name: str, backend: LogitBackend, *, binary: bool) -> float:
-    from logitgate.debiasing.permutation import (
-        aauto_calibrate_backend,
-        get_model_temperature,
-        has_known_or_cached_temperature,
-    )
-
-    if has_known_or_cached_temperature(model_name, binary=binary):
-        return get_model_temperature(model_name, binary=binary)
+    if _temperature.has_known_or_cached_temperature(model_name, binary=binary):
+        return _temperature.get_model_temperature(model_name, binary=binary)
     async with _get_async_cal_lock(_cal_lock_key(model_name)):
-        if has_known_or_cached_temperature(model_name, binary=binary):
-            return get_model_temperature(model_name, binary=binary)
-        cal = await aauto_calibrate_backend(backend, model_key=model_name, strict_cache_io=False)
+        if _temperature.has_known_or_cached_temperature(model_name, binary=binary):
+            return _temperature.get_model_temperature(model_name, binary=binary)
+        cal = await _temperature.aauto_calibrate_backend(backend, model_key=model_name, strict_cache_io=False)
         return cal.optimal_temperature if binary else (cal.multiclass_temperature or cal.optimal_temperature)
 
 

@@ -309,8 +309,8 @@ def test_dory_recurrent_max_loops_boundary_no_early_halt() -> None:
 
 
 def test_dory_recurrent_exact_threshold_ties() -> None:
-    """Kills line 100 (<= -> <) on entropy and prob_delta in dory_recurrent."""
-    # Test A: exact equality prob_delta == kl_stability_threshold (0.0)
+    """Verifies binary KL divergence strict `<` and entropy `<=` thresholds in dory_recurrent."""
+    # Test A: exact equality kl_div == kl_stability_threshold (0.0) does NOT halt under strict `<`
     call_idx = 0
     def controlled_lm_head(h: Any) -> list[float]:
         nonlocal call_idx
@@ -320,17 +320,29 @@ def test_dory_recurrent_exact_threshold_ties() -> None:
         logits[350] = 0.0
         return logits
 
-    trace_delta = execute_adaptive_recurrent_loops(
+    trace_zero_thresh = execute_adaptive_recurrent_loops(
         initial_hidden_state=0,
         recurrent_step_fn=lambda h, idx: idx,
         lm_head=controlled_lm_head,
         min_loops=1,
         max_loops=3,
         entropy_halt_threshold=1.0,
-        kl_stability_threshold=0.0,  # Exact equality: prob_delta == 0.0
+        kl_stability_threshold=0.0,  # kl_div == 0.0 is not strictly < 0.0
     )
-    assert trace_delta.halted_early is True
-    assert trace_delta.loops_executed == 2
+    assert trace_zero_thresh.halted_early is False
+    assert trace_zero_thresh.loops_executed == 3
+
+    trace_pos_thresh = execute_adaptive_recurrent_loops(
+        initial_hidden_state=0,
+        recurrent_step_fn=lambda h, idx: idx,
+        lm_head=controlled_lm_head,
+        min_loops=1,
+        max_loops=3,
+        entropy_halt_threshold=1.0,
+        kl_stability_threshold=1e-9,  # kl_div == 0.0 < 1e-9 halts on loop 2
+    )
+    assert trace_pos_thresh.halted_early is True
+    assert trace_pos_thresh.loops_executed == 2
 
     # Test B: exact equality entropy == entropy_halt_threshold (1.0)
     def balanced_lm_head(h: Any) -> list[float]:

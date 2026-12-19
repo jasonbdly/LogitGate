@@ -87,7 +87,7 @@ Compiling a Tier-A bundle requires neither retraining infrastructure nor extra i
 
 ### Three-Step Workflow
 
-1. **Compile from telemetry (or a labeled dataset)**: Point `compile_distillation_bundle` (or `logitgate distill compile`) at your JSONL telemetry file.
+1. **Compile from telemetry (or a labeled dataset)**: Point `compile_distillation_bundle` (or its async twin `acompile_distillation_bundle`, or `logitgate distill compile`) at your JSONL telemetry file.
 2. **Save the `<50 KB` artifact**: Store the resulting JSON bundle in version control or your deployment artifact store alongside your service config.
 3. **Attach to `LogitGate`**: Pass the bundle path once when constructing your gate; anchor retrieval, topic-overlap filtering, and 5-signal calibration run automatically on every check.
 

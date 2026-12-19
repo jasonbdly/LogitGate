@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from logitgate._validation import first_not_none
 from logitgate.calibration.conformal import _ceil4, _floor4
 from logitgate.calibration.profile import (
     CalibrationProfile,
@@ -28,6 +29,18 @@ _LOGIT_EPS = 1e-6
 def _safe_logit(p: float) -> float:
     clamped = max(_LOGIT_EPS, min(1.0 - _LOGIT_EPS, float(p)))
     return math.log(clamped / (1.0 - clamped))
+
+
+@dataclass(frozen=True, slots=True)
+class AdaptiveDecisionState:
+    """Atomic adaptive conformal decision state for the current step."""
+
+    theta: float
+    fail_threshold: float
+    pass_threshold: float
+    fail_log_odds: float
+    pass_log_odds: float
+    force_ambiguous: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,56 +169,26 @@ class AdaptiveConformalController:
             loaded_profile = loaded_bundle.profile
         bundle_mc = loaded_bundle.meta_calibrator if loaded_bundle is not None else None
 
-        raw_pass = (
-            pass_threshold
-            if pass_threshold is not None
-            else (
-                explicit_profile.pass_threshold
-                if explicit_profile is not None and explicit_profile.pass_threshold is not None
-                else (
-                    bundle_mc.pass_threshold
-                    if bundle_mc is not None and bundle_mc.pass_threshold is not None
-                    else (
-                        loaded_profile.pass_threshold
-                        if loaded_profile is not None and loaded_profile.pass_threshold is not None
-                        else LogitGateDefaults.pass_threshold
-                    )
-                )
-            )
+        raw_pass: Any = first_not_none(
+            pass_threshold,
+            explicit_profile.pass_threshold if explicit_profile is not None else None,
+            bundle_mc.pass_threshold if bundle_mc is not None else None,
+            loaded_profile.pass_threshold if loaded_profile is not None else None,
+            LogitGateDefaults.pass_threshold,
         )
-        raw_fail = (
-            fail_threshold
-            if fail_threshold is not None
-            else (
-                explicit_profile.fail_threshold
-                if explicit_profile is not None and explicit_profile.fail_threshold is not None
-                else (
-                    bundle_mc.fail_threshold
-                    if bundle_mc is not None and bundle_mc.fail_threshold is not None
-                    else (
-                        loaded_profile.fail_threshold
-                        if loaded_profile is not None and loaded_profile.fail_threshold is not None
-                        else LogitGateDefaults.fail_threshold
-                    )
-                )
-            )
+        raw_fail: Any = first_not_none(
+            fail_threshold,
+            explicit_profile.fail_threshold if explicit_profile is not None else None,
+            bundle_mc.fail_threshold if bundle_mc is not None else None,
+            loaded_profile.fail_threshold if loaded_profile is not None else None,
+            LogitGateDefaults.fail_threshold,
         )
-        raw_alpha = (
-            target_risk_alpha
-            if target_risk_alpha is not None
-            else (
-                explicit_profile.target_risk_alpha
-                if explicit_profile is not None and explicit_profile.target_risk_alpha is not None
-                else (
-                    bundle_mc.target_risk_alpha
-                    if bundle_mc is not None and bundle_mc.target_risk_alpha is not None
-                    else (
-                        loaded_profile.target_risk_alpha
-                        if loaded_profile is not None and loaded_profile.target_risk_alpha is not None
-                        else 0.05
-                    )
-                )
-            )
+        raw_alpha: Any = first_not_none(
+            target_risk_alpha,
+            explicit_profile.target_risk_alpha if explicit_profile is not None else None,
+            bundle_mc.target_risk_alpha if bundle_mc is not None else None,
+            loaded_profile.target_risk_alpha if loaded_profile is not None else None,
+            0.05,
         )
 
         for name, val in (("pass_threshold", raw_pass), ("fail_threshold", raw_fail)):
@@ -365,15 +348,22 @@ class AdaptiveConformalController:
         with self._lock:
             return tuple(self._history)
 
-    def _compute_state_unlocked(self) -> tuple[float, float, float, float, float, bool]:
-        """Returns ``(theta, fail_t, pass_t, fail_lo, pass_lo, force_ambiguous)``."""
+    def _compute_state_unlocked(self) -> AdaptiveDecisionState:
+        """Computes the current :class:`AdaptiveDecisionState` while holding ``self._lock``."""
         theta = self._theta
         force_ambig = theta >= self._abstain_theta
         pass_lo = self._base_pass_lo + theta
         fail_lo = self._base_fail_lo - theta
 
         if abs(theta) <= 1e-12:
-            return 0.0, self._base_fail, self._base_pass, self._base_fail_lo, self._base_pass_lo, False
+            return AdaptiveDecisionState(
+                theta=0.0,
+                fail_threshold=self._base_fail,
+                pass_threshold=self._base_pass,
+                fail_log_odds=self._base_fail_lo,
+                pass_log_odds=self._base_pass_lo,
+                force_ambiguous=False,
+            )
 
         raw_pass = clamped_sigmoid(pass_lo)
         raw_fail = clamped_sigmoid(fail_lo)
@@ -394,28 +384,35 @@ class AdaptiveConformalController:
             pass_lo = _safe_logit(pass_t)
             fail_lo = _safe_logit(fail_t)
 
-        return theta, fail_t, pass_t, fail_lo, pass_lo, force_ambig
+        return AdaptiveDecisionState(
+            theta=theta,
+            fail_threshold=fail_t,
+            pass_threshold=pass_t,
+            fail_log_odds=fail_lo,
+            pass_log_odds=pass_lo,
+            force_ambiguous=force_ambig,
+        )
 
     def current_thresholds(self) -> tuple[float, float, bool]:
         """Returns ``(fail_threshold, pass_threshold, force_ambiguous)`` for the current step."""
         with self._lock:
-            _, fail_t, pass_t, _, _, force_ambig = self._compute_state_unlocked()
-            return fail_t, pass_t, force_ambig
+            state = self._compute_state_unlocked()
+            return state.fail_threshold, state.pass_threshold, state.force_ambiguous
 
-    def current_decision_state(self) -> tuple[float, float, float, float, float, bool]:
-        """Returns ``(theta, fail_t, pass_t, fail_lo, pass_lo, force_ambiguous)`` atomically."""
+    def current_decision_state(self) -> AdaptiveDecisionState:
+        """Returns the current :class:`AdaptiveDecisionState` atomically."""
         with self._lock:
             return self._compute_state_unlocked()
 
     def cache_fingerprint(self) -> dict[str, Any]:
         """Deterministic snapshot of active adaptive cutoffs for `VerdictCache` key isolation."""
         with self._lock:
-            theta, fail_t, pass_t, _, _, force_ambig = self._compute_state_unlocked()
+            state = self._compute_state_unlocked()
             return {
-                "theta": round(theta, 6),
-                "fail_threshold": fail_t,
-                "pass_threshold": pass_t,
-                "force_ambiguous": force_ambig,
+                "theta": round(state.theta, 6),
+                "fail_threshold": state.fail_threshold,
+                "pass_threshold": state.pass_threshold,
+                "force_ambiguous": state.force_ambiguous,
                 "feedback_mode": self._feedback_mode,
             }
 
@@ -533,7 +530,7 @@ class AdaptiveConformalController:
                 self._observed_l1_errors += 1
             self._ips_error_sum += ips_err
 
-            _, fail_after, pass_after, _, _, force_after = self._compute_state_unlocked()
+            state_after = self._compute_state_unlocked()
             rec = AdaptiveStepRecord(
                 step=self._total_steps,
                 l1_status=l1_status,
@@ -545,9 +542,9 @@ class AdaptiveConformalController:
                 audited_fast_path=audited_fast_path,
                 theta_before=round(theta_before, 6),
                 theta_after=round(theta_next, 6),
-                fail_threshold_after=fail_after,
-                pass_threshold_after=pass_after,
-                force_ambiguous_after=force_after,
+                fail_threshold_after=state_after.fail_threshold,
+                pass_threshold_after=state_after.pass_threshold,
+                force_ambiguous_after=state_after.force_ambiguous,
             )
             self._history.append(rec)
             return rec
@@ -568,8 +565,8 @@ class AdaptiveConformalController:
             self._theta_max = max(self._theta_max, self._theta)
             if float(delta_theta) > 0.0:
                 self._drift_boosts_applied += 1
-            _, fail_t, pass_t, _, _, force_ambig = self._compute_state_unlocked()
-            return fail_t, pass_t, force_ambig
+            state = self._compute_state_unlocked()
+            return state.fail_threshold, state.pass_threshold, state.force_ambiguous
 
     def reset(self) -> None:
         """Resets $\\theta_t$ and step counters back to initial Split-A calibration state."""
@@ -589,27 +586,27 @@ class AdaptiveConformalController:
     def to_profile(self) -> CalibrationProfile:
         """Exports the controller's active thresholds as a portable `CalibrationProfile`."""
         with self._lock:
-            _, fail_t, pass_t, _, _, _ = self._compute_state_unlocked()
+            state = self._compute_state_unlocked()
             if self._profile is not None:
                 return self._profile.model_copy(
                     update={
-                        "fail_threshold": fail_t,
-                        "pass_threshold": pass_t,
+                        "fail_threshold": state.fail_threshold,
+                        "pass_threshold": state.pass_threshold,
                         "target_risk_alpha": self._alpha,
                     }
                 )
             return CalibrationProfile(
                 model="default",
                 binary_temperature=1.0,
-                fail_threshold=fail_t,
-                pass_threshold=pass_t,
+                fail_threshold=state.fail_threshold,
+                pass_threshold=state.pass_threshold,
                 target_risk_alpha=self._alpha,
             )
 
     def summary(self) -> AdaptiveConformalSummary:
         """Returns an immutable summary of selective risk and threshold adaptation."""
         with self._lock:
-            theta, fail_t, pass_t, _, _, force_ambig = self._compute_state_unlocked()
+            state = self._compute_state_unlocked()
             overall_risk = (
                 round(self._observed_l1_errors / self._total_steps, 4)
                 if self._total_steps > 0
@@ -637,12 +634,12 @@ class AdaptiveConformalController:
                 target_risk_alpha=self._alpha,
                 step_size=self._step_size,
                 theta_initial=0.0,
-                theta_current=round(theta, 6),
+                theta_current=round(state.theta, 6),
                 theta_max=round(self._theta_max, 6),
                 base_fail_threshold=self._base_fail,
                 base_pass_threshold=self._base_pass,
-                current_fail_threshold=fail_t,
-                current_pass_threshold=pass_t,
-                force_ambiguous=force_ambig,
+                current_fail_threshold=state.fail_threshold,
+                current_pass_threshold=state.pass_threshold,
+                force_ambiguous=state.force_ambiguous,
                 drift_boosts_applied=self._drift_boosts_applied,
             )

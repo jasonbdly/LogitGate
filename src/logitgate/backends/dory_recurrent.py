@@ -36,10 +36,28 @@ def execute_adaptive_recurrent_loops(
     """Executes latent recurrent loops (e.g., Dory-4B) with early-exit halting when:
 
       1. Binary verdict entropy drops below `entropy_halt_threshold`, AND
-      2. Consecutive loop log-prob shift is below `kl_stability_threshold`.
+      2. Consecutive loop binary KL divergence drops below `kl_stability_threshold`.
     """
-    if min_loops < 1 or max_loops < min_loops:
-        raise ValueError(f"Expected 1 <= min_loops <= max_loops, got min_loops={min_loops}, max_loops={max_loops}")
+    if (
+        isinstance(min_loops, bool)
+        or not isinstance(min_loops, int)
+        or isinstance(max_loops, bool)
+        or not isinstance(max_loops, int)
+        or min_loops < 1
+        or max_loops < min_loops
+    ):
+        raise ValueError(
+            f"Expected 1 <= min_loops <= max_loops, got min_loops={min_loops!r}, max_loops={max_loops!r}"
+        )
+    if (
+        isinstance(kl_stability_threshold, bool)
+        or not isinstance(kl_stability_threshold, (int, float))
+        or not math.isfinite(kl_stability_threshold)
+        or kl_stability_threshold < 0.0
+    ):
+        raise ValueError(
+            f"kl_stability_threshold must be a finite float >= 0.0, got {kl_stability_threshold!r}"
+        )
 
     h = initial_hidden_state
     entropies: list[float] = []
@@ -47,6 +65,7 @@ def execute_adaptive_recurrent_loops(
     last_logits: Any = None
 
     effective_token_map = token_map or SurfaceTokenMap(
+        # SentencePiece / ASCII token IDs: 319 (" A") / 65 ("A") and 350 (" B") / 66 ("B")
         positive_token_ids=(319, 65),
         negative_token_ids=(350, 66),
     )
@@ -93,8 +112,10 @@ def execute_adaptive_recurrent_loops(
         entropies.append(entropy)
 
         if loop_idx >= min_loops and loop_idx < max_loops and prev_p_pos is not None:
-            prob_delta = abs(p_pos - prev_p_pos)
-            if entropy <= entropy_halt_threshold and prob_delta <= kl_stability_threshold:
+            p = min(max(p_pos, 1e-12), 1.0 - 1e-12)
+            q = min(max(prev_p_pos, 1e-12), 1.0 - 1e-12)
+            kl_div = p * math.log(p / q) + (1.0 - p) * math.log((1.0 - p) / (1.0 - q))
+            if entropy <= entropy_halt_threshold and kl_div < kl_stability_threshold:
                 return RecurrentLoopTrace(
                     loops_executed=loop_idx,
                     entropy_trajectory=tuple(entropies),

@@ -221,9 +221,9 @@ class TestAdaptiveMutantsAndCoverage:
         )
         gate._theta = 1e-12
         state = gate._compute_state_unlocked()
-        assert state[0] == 0.0
-        assert state[1] == 0.18
-        assert state[2] == 0.82
+        assert state.theta == 0.0
+        assert state.fail_threshold == 0.18
+        assert state.pass_threshold == 0.82
 
     def test_adaptive_gate_audit_sample_rate_rng_boundary_kills_line429(self) -> None:
         mock_prof = CalibrationProfile(
@@ -329,7 +329,9 @@ class TestAdaptiveMutantsAndCoverage:
         assert gate.theta > 0.0
         assert len(gate.history) >= 4
         assert len(gate.current_thresholds()) == 3
-        assert len(gate.current_decision_state()) == 6
+        ds = gate.current_decision_state()
+        assert ds.theta > 0.0
+        assert ds.fail_threshold <= ds.pass_threshold
         assert isinstance(gate.cache_fingerprint(), dict)
 
         exp_prof = gate.to_profile()
@@ -880,9 +882,8 @@ class TestPermutationMutantsAndCoverage:
         assert has_known_or_cached_temperature("unknown_model_xyz") is False
 
     def test_empirical_auroc_tie_boundary_kills_line395(self) -> None:
-        data = [(0.0, 1), (1e-12, 0)]
-        auroc = _compute_binary_auroc(data)
-        assert auroc == 0.5
+        assert _compute_binary_auroc([(0.0, 1), (0.0, 0)]) == 0.5
+        assert _compute_binary_auroc([(0.0, 1), (1e-12, 0)]) == 0.0
 
     def test_fit_multiclass_temperature_ratio_math_kills_line497(self) -> None:
         samples = [

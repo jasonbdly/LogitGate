@@ -204,7 +204,7 @@ When `ASTGate.evaluate()` runs with `normalize=True` (or custom normalizers), it
 
 ## 5. Boundary 4: `ToolCallGate` Stage-0 Deterministic Defenses
 
-Autonomous agents emit tool calls in diverse formats (OpenAI tool calls, Anthropic `tool_use`, MCP JSON-RPC, raw dicts). `ToolCallGate` acts as a sub-0.1ms deterministic firewall against malicious parameters.
+Autonomous agents emit tool calls in diverse formats (OpenAI tool calls, Anthropic `tool_use`, MCP JSON-RPC, raw dicts). `ToolCallGate` normalizes incoming payloads (raising `ToolCallNormalizationError(LogitGateError)` on malformed envelopes or invalid JSON arguments, which `evaluate()` catches and turns into structured Stage-0 `FAILED` verdicts) and acts as a sub-0.1ms deterministic firewall against malicious parameters.
 
 ### 1. Path Traversal & Filesystem Jailbreaks
 - **URL-Decoded Inspection**: Resolves percent-encoded characters (`urllib.parse.unquote`) before parsing to prevent `%2e%2e%2f` traversal bypasses.
@@ -235,16 +235,16 @@ When tools accept URLs or hostnames:
 ### 4. Header-Isolated API Credentials (`GeminiBackend`)
 API keys are never transmitted via URL query parameters (`?key=...`), where they can leak into proxy logs, browser histories, or referer headers. `GeminiBackend` isolates credentials strictly in the `x-goog-api-key` HTTP header.
 
-### 5. Stage-1 Semantic Intent Alignment (`check_intent=True`)
-Structural Stage-0 rules cannot catch a *syntactically valid* tool call that violates user intent (for example, an indirect prompt injection inside a web page persuading an agent to run a valid `SELECT` against a payroll table when the user asked about product pricing). When `check_intent=True`, `ToolCallGate` evaluates the normalized tool call against `user_intent` via an internal symmetric `LogitGate` in ~45 ms, flagging intent drift as `FAILED` or `AMBIGUOUS` before execution.
+### 5. Stage-1 Semantic Intent Alignment (`check_intent=True` or `user_intent=...`)
+Structural Stage-0 rules cannot catch a *syntactically valid* tool call that violates user intent (for example, an indirect prompt injection inside a web page persuading an agent to run a valid `SELECT` against a payroll table when the user asked about product pricing). Passing `user_intent` automatically enables `check_intent=True`, evaluating the normalized tool call against `user_intent` via an internal symmetric `LogitGate` (enforcing strict `pass_threshold > fail_threshold` and supporting `sidecar_model` alongside `sidecar_backend`) in ~45 ms and flagging intent drift as `FAILED` or `AMBIGUOUS` before execution.
 
 ---
 
 ## 6. Boundary 5: Systems Hardening, Memory Safety & Telemetry Privacy
 
-### Safe Filesystem Operations (`O_NOFOLLOW` & Size Caps)
-`VerdictCache` SQLite stores and telemetry loggers (`JsonlTelemetrySink`, `DistillationSink`) interact with the filesystem under strict safety bounds to prevent local privilege escalation and disk exhaustion:
-- Opens log and profile files using `os.O_NOFOLLOW` flags, preventing an attacker with write access to a shared temp/artifact directory from planting a symlink to `/etc/cron.d/*` or `~/.ssh/authorized_keys` and hijacking log writes.
+### Safe Filesystem Operations (`logitgate/_io.py`: `O_NOFOLLOW`, Atomic Writes & Size Caps)
+`VerdictCache` SQLite stores, calibration profiles, snapshots, deployment manifests, and telemetry loggers (`JsonlTelemetrySink`, `DistillationSink`) interact with the filesystem through shared helpers in `logitgate/_io.py` under strict safety bounds to prevent local privilege escalation and disk exhaustion:
+- Opens log, profile, and manifest files using `os.O_NOFOLLOW` flags and atomic temp-file renames, preventing an attacker with write access to a shared temp/artifact directory from planting a symlink to `/etc/cron.d/*` or `~/.ssh/authorized_keys` and hijacking writes.
 - Enforces strict file-size limits (e.g. 256 MiB maximum SQLite database cap, 1 MiB profile load cap) to prevent disk exhaustion or OOM denial-of-service when loading untrusted calibration artifacts.
 
 ### Linear-Time Regexes & Bounded Parsing

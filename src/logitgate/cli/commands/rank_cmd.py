@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import stat
-import sys
 from pathlib import Path
 from typing import Any
 
 from logitgate.backends.base import resolve_logit_backend
-from logitgate.cli.commands.common import EXIT_FAILED, EXIT_OK
+from logitgate.cli.commands.common import EXIT_FAILED, EXIT_OK, cli_error
 from logitgate.cli.style import sanitize_terminal_text
 from logitgate.gates.ast_gate import ASTGate
 from logitgate.gates.logit_gate import LogitGate
@@ -24,9 +24,8 @@ def _cmd_rank(args: argparse.Namespace) -> int:
         try:
             with open(file_path, encoding="utf-8") as f:
                 cand_list.append(f.read())
-        except (OSError, UnicodeDecodeError) as e:
-            sys.stderr.write(f"Error reading file '{file_path}': {sanitize_terminal_text(str(e))}\n")
-            return EXIT_FAILED
+        except (OSError, UnicodeDecodeError) as exc:
+            return cli_error(f"Error reading file '{file_path}': {exc}")
 
     candidates_input: Any = cand_list
     if args.candidates_json is not None:
@@ -34,19 +33,14 @@ def _cmd_rank(args: argparse.Namespace) -> int:
         try:
             st = json_path.stat()
             if not stat.S_ISREG(st.st_mode):
-                sys.stderr.write(f"Error: '{args.candidates_json}' is not a regular file.\n")
-                return EXIT_FAILED
+                return cli_error(f"Error: '{args.candidates_json}' is not a regular file.")
             if st.st_size > _MAX_CANDIDATES_JSON_BYTES:
-                sys.stderr.write(
-                    f"Error: Candidates JSON '{args.candidates_json}' exceeds 4 MiB limit.\n"
+                return cli_error(
+                    f"Error: Candidates JSON '{args.candidates_json}' exceeds 4 MiB limit."
                 )
-                return EXIT_FAILED
             loaded = json.loads(json_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:
-            sys.stderr.write(
-                f"Error loading candidates JSON '{args.candidates_json}': {sanitize_terminal_text(str(e))}\n"
-            )
-            return EXIT_FAILED
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            return cli_error(f"Error loading candidates JSON '{args.candidates_json}': {exc}")
 
         if isinstance(loaded, dict):
             if not cand_list:
@@ -63,20 +57,24 @@ def _cmd_rank(args: argparse.Namespace) -> int:
             cand_list.extend(loaded)
             candidates_input = cand_list
         else:
-            sys.stderr.write(
-                f"Error: --candidates-json must contain a JSON array or object, got {type(loaded).__name__}.\n"
+            return cli_error(
+                f"Error: --candidates-json must contain a JSON array or object, got {type(loaded).__name__}."
             )
-            return EXIT_FAILED
 
     if len(candidates_input) < 2:
-        sys.stderr.write(
-            "Error: rank requires at least 2 candidates via --candidate, --file, or --candidates-json.\n"
+        return cli_error(
+            "Error: rank requires at least 2 candidates via --candidate, --file, or --candidates-json."
         )
-        return EXIT_FAILED
 
-    sink = JsonlTelemetrySink(args.telemetry_out) if getattr(args, "telemetry_out", None) else None
-    resolved_backend = resolve_logit_backend(args.backend, model=args.model)
-    try:
+    with contextlib.ExitStack() as stack:
+        telemetry_out = getattr(args, "telemetry_out", None)
+        sink = JsonlTelemetrySink(telemetry_out) if telemetry_out else None
+        if sink is not None:
+            stack.callback(sink.close)
+
+        resolved_backend = resolve_logit_backend(args.backend, model=args.model)
+        stack.callback(resolved_backend.close)
+
         pre_gate = (
             ASTGate(syntax=args.ast_syntax, normalize=args.normalize)
             if (args.ast_syntax or args.normalize)
@@ -108,10 +106,6 @@ def _cmd_rank(args: argparse.Namespace) -> int:
             telemetry_sink=sink,
         )
         result = gate.select(candidates_input)
-    finally:
-        resolved_backend.close()
-        if sink is not None:
-            sink.close()
 
     if args.json:
         payload = {

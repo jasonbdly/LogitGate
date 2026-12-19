@@ -524,7 +524,7 @@ def test_calibrate_score_thresholds_guarantees_and_gate_wiring() -> None:
 
     backend = _PromptKeyedLogitBackend(responder=_mid_score_responder)
     gate = ScoreGate("Rate code quality", backend=backend, profile=prof)
-    assert gate.threshold == st.score_threshold
+    assert gate.pass_threshold == st.score_threshold
     assert gate.fail_threshold == st.score_fail_threshold
     v = gate.evaluate("some code")
     assert v.status == DecisionStatus.AMBIGUOUS
@@ -721,7 +721,7 @@ async def test_gate_profile_precedence_no_lazy_probes_and_snapshot_replay(tmp_pa
     sg = ScoreGate("Rate?", backend=byo, profile=prof_path, save_on_fail=False)
     assert sg._needs_lazy_calibration is False
     assert sg.logit_temperature == pytest.approx(0.65)
-    assert sg.threshold == pytest.approx(4.2)
+    assert sg.pass_threshold == pytest.approx(4.2)
     assert sg.fail_threshold == pytest.approx(2.4)
 
     jg = JudgeGate("Judge?", backend=byo, profile=prof_path)

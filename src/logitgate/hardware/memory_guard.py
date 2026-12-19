@@ -3,6 +3,20 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
+
+_BYTES_PER_MIB = 1024 * 1024
+_RESERVED_SPILLOVER_RATIO = 0.96
+
+
+def parse_cuda_device_index(device: Any) -> int:
+    """Extracts the numeric CUDA device index from a device specifier (default ``0``)."""
+    dev_str = str(device)
+    if ":" in dev_str:
+        _, _, idx_str = dev_str.partition(":")
+        if idx_str.isdigit():
+            return int(idx_str)
+    return 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,13 +57,14 @@ class PCIeSpilloverGuard:
             alloc_bytes = torch.cuda.memory_allocated(self.device_index)
             reserved_bytes = torch.cuda.memory_reserved(self.device_index)
 
-            free_mb = free_bytes / (1024 * 1024)
-            total_mb = total_bytes / (1024 * 1024)
-            alloc_mb = alloc_bytes / (1024 * 1024)
-            reserved_mb = reserved_bytes / (1024 * 1024)
+            free_mb = free_bytes / _BYTES_PER_MIB
+            total_mb = total_bytes / _BYTES_PER_MIB
+            alloc_mb = alloc_bytes / _BYTES_PER_MIB
+            reserved_mb = reserved_bytes / _BYTES_PER_MIB
 
             spillover_risk = (
-                free_mb < self.min_free_headroom_mb or reserved_mb > (total_mb * 0.96)
+                free_mb < self.min_free_headroom_mb
+                or reserved_mb > (total_mb * _RESERVED_SPILLOVER_RATIO)
             )
             return VRAMWatermarkStatus(
                 allocated_mb=round(alloc_mb, 2),

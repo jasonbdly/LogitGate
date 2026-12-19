@@ -5,7 +5,7 @@ import json
 import re
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -185,6 +185,198 @@ def _detect_dag_cycle(tasks: list[dict[str, Any]]) -> str | None:
     return None
 
 
+_JSON_TYPE_MAP: dict[str, type | tuple[type, ...]] = {
+    "string": str,
+    "integer": int,
+    "number": (int, float),
+    "boolean": bool,
+    "array": list,
+    "object": dict,
+    "null": type(None),
+}
+
+
+def _matches_json_type(val: Any, expected_spec: Any) -> bool:
+    if isinstance(expected_spec, str):
+        if expected_spec not in _JSON_TYPE_MAP:
+            return True
+        if isinstance(val, bool) and expected_spec in ("integer", "number"):
+            return False
+        return isinstance(val, _JSON_TYPE_MAP[expected_spec])
+    if isinstance(expected_spec, (list, tuple)):
+        return any(_matches_json_type(val, item) for item in expected_spec)
+    return True
+
+
+def _is_standard_json_schema(schema: Mapping[str, Any]) -> bool:
+    return any(
+        k in schema
+        for k in ("$schema", "properties", "required", "items", "additionalProperties")
+    ) or (
+        set(schema.keys()) <= {"type", "title", "description", "enum"}
+        and isinstance(schema.get("type"), (str, list, tuple))
+    )
+
+
+def _validate_standard_json_schema(
+    obj: Any,
+    schema: Mapping[str, Any],
+    *,
+    path: str,
+    is_root: bool,
+) -> tuple[str, str, dict[str, Any] | None] | None:
+    if "type" in schema:
+        top_type = schema["type"]
+        if not _matches_json_type(obj, top_type):
+            if is_root and path == "root":
+                return (
+                    ASTFailureCode.JSON_TYPE_ERROR,
+                    f"Expected JSON {top_type} for schema validation, got {type(obj).__name__}",
+                    None,
+                )
+            return (
+                ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
+                f"At {path}: expected {top_type}, got {type(obj).__name__}",
+                {"path": path, "expected_type": top_type},
+            )
+    elif not isinstance(obj, dict) and (
+        is_root
+        or "properties" in schema
+        or "required" in schema
+        or "additionalProperties" in schema
+    ):
+        if is_root and path == "root":
+            return (
+                ASTFailureCode.JSON_TYPE_ERROR,
+                f"Expected JSON object (dict) for schema validation, got {type(obj).__name__}",
+                None,
+            )
+        return (
+            ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
+            f"At {path}: expected object/dict, got {type(obj).__name__}",
+            {"path": path, "expected_type": "object"},
+        )
+
+    if "enum" in schema and isinstance(schema["enum"], (list, tuple)) and obj not in schema["enum"]:
+        return (
+            ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
+            f"At {path}: value {obj!r} not in enum {schema['enum']!r}",
+            {"path": path},
+        )
+
+    if isinstance(obj, list):
+        items_spec = schema.get("items")
+        if isinstance(items_spec, Mapping):
+            for idx_item, elem in enumerate(obj):
+                item_err = _validate_standard_json_schema(
+                    elem, items_spec, path=f"{path}[{idx_item}]", is_root=False
+                )
+                if item_err is not None:
+                    return item_err
+    elif isinstance(obj, dict):
+        required_keys = schema.get("required")
+        if isinstance(required_keys, (list, tuple, set)):
+            for req_key in required_keys:
+                if req_key not in obj:
+                    msg = (
+                        f"Missing required JSON key: '{req_key}'"
+                        if is_root and path == "root"
+                        else f"At {path}: missing required property '{req_key}'"
+                    )
+                    return (
+                        ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
+                        msg,
+                        {"missing_key": req_key},
+                    )
+
+        if schema.get("additionalProperties") is False:
+            props_map = schema.get("properties")
+            allowed = set(props_map.keys()) if isinstance(props_map, Mapping) else set()
+            for key in obj:
+                if key not in allowed:
+                    return (
+                        ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
+                        f"At {path}: additional property '{key}' is not allowed",
+                        {"additional_property": key},
+                    )
+
+        props = schema.get("properties")
+        if isinstance(props, Mapping):
+            for prop_name, prop_def in props.items():
+                if prop_name in obj and isinstance(prop_def, Mapping):
+                    child_path = f"{path}.{prop_name}" if path != "root" else prop_name
+                    prop_err = _validate_standard_json_schema(
+                        obj[prop_name], prop_def, path=child_path, is_root=False
+                    )
+                    if prop_err is not None:
+                        return prop_err
+
+    return None
+
+
+def _validate_dict_json_schema_detailed(
+    obj: Any,
+    schema: Mapping[str, Any],
+    *,
+    path: str = "root",
+) -> tuple[str, str, dict[str, Any] | None] | None:
+    if _is_standard_json_schema(schema):
+        return _validate_standard_json_schema(obj, schema, path=path, is_root=True)
+
+    if not isinstance(obj, dict):
+        if path == "root":
+            return (
+                ASTFailureCode.JSON_TYPE_ERROR,
+                f"Expected JSON object (dict) for schema validation, got {type(obj).__name__}",
+                None,
+            )
+        return (
+            ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
+            f"At {path}: expected object/dict, got {type(obj).__name__}",
+            {"path": path, "expected_type": "object"},
+        )
+
+    for key, expected in schema.items():
+        if key not in obj:
+            return (
+                ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
+                f"Missing required JSON key: '{key}'",
+                {"missing_key": key},
+            )
+        val = obj[key]
+        if isinstance(expected, str) and expected in _JSON_TYPE_MAP:
+            if not _matches_json_type(val, expected):
+                return (
+                    ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
+                    f"Key '{key}' expected type {expected}, got {type(val).__name__}",
+                    {"property": key, "expected_type": expected},
+                )
+        elif isinstance(expected, type) and (
+            not isinstance(val, expected)
+            or (isinstance(val, bool) and expected in (int, float))
+        ):
+            return (
+                ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
+                f"Key '{key}' expected type {expected.__name__}, got {type(val).__name__}",
+                {"property": key, "expected_type": expected.__name__},
+            )
+    return None
+
+
+def validate_dict_json_schema(
+    obj: Any,
+    schema: Mapping[str, Any],
+    *,
+    path: str = "root",
+) -> str | None:
+    """Validates ``obj`` against a JSON Schema mapping (or shorthand ``{key: type}`` dict).
+
+    Returns a human-readable error message on failure, or ``None`` if valid.
+    """
+    err_info = _validate_dict_json_schema_detailed(obj, schema, path=path)
+    return err_info[1] if err_info is not None else None
+
+
 class ASTFailureCode:
     """Standardized failure codes for Layer 0 deterministic AST and contract verification."""
 
@@ -262,8 +454,8 @@ class ASTGate(BaseGate):
         try:
             resolved_cache = resolve_verdict_cache(cache)
         except BaseException:
-            if owns_sink and resolved_sink not in (None, False):
-                resolved_sink.close()  # type: ignore[union-attr]
+            if owns_sink and resolved_sink is not None and resolved_sink is not False:
+                resolved_sink.close()
             raise
         if min_length is not None and (isinstance(min_length, bool) or not isinstance(min_length, int) or min_length < 0):
             raise ConfigurationError(f"min_length must be a non-negative integer, got {min_length!r}")
@@ -343,6 +535,25 @@ class ASTGate(BaseGate):
             config["acyclic_dag"] = self.acyclic_dag
         return config
 
+    def with_normalize(self, normalize: bool | Callable[[Any], Any]) -> ASTGate:
+        """Returns a new ``ASTGate`` preserving this gate's config with an updated ``normalize`` setting."""
+        return ASTGate(
+            syntax=self.syntax,
+            forbidden_imports=self.forbidden_imports,
+            forbidden_patterns=self.forbidden_patterns,
+            required_sections=self.required_sections,
+            acyclic_dag=self.acyclic_dag,
+            json_schema=self.json_schema,
+            min_length=self.min_length,
+            max_length=self.max_length,
+            validators=self.validators,
+            normalize=normalize,
+            save_on_fail=self.save_on_fail,
+            telemetry_sink=self.telemetry_sink,
+            cache=self.cache,
+            name=self.name,
+        )
+
     def __repr__(self) -> str:
         features = []
         if self.syntax:
@@ -379,7 +590,7 @@ class ASTGate(BaseGate):
         call_kwargs: dict[str, Any] | None = None,
     ) -> Verdict:
         latency = (time.perf_counter() - t0) * 1000.0
-        meta = {"failure_code": code}
+        meta: dict[str, Any] = {"failure_code": code}
         if metadata:
             meta.update(metadata)
         trace = LayerTrace(
@@ -399,36 +610,7 @@ class ASTGate(BaseGate):
             reason=err,
             traces=[trace],
         )
-        from logitgate.cache import store_cached_verdict
-        from logitgate.snapshot import persist_failure_snapshot
-        from logitgate.telemetry.sinks import emit_verdict_telemetry
-
-        kw = call_kwargs or {}
-        store_cached_verdict(
-            self,
-            candidate,
-            verdict,
-            gate_cache=self.cache,
-            call_kwargs=kw,
-        )
-        emit_verdict_telemetry(
-            verdict,
-            candidate=candidate,
-            gate_name=self.name,
-            gate_type="ASTGate",
-            gate_sink=self.telemetry_sink,
-            call_kwargs=kw,
-        )
-        persist_failure_snapshot(
-            verdict=verdict,
-            candidate=candidate,
-            save_on_fail=bool(kw.get("save_on_fail", self.save_on_fail)),
-            test_name=kw.get("test_name"),
-            snapshot_dir=kw.get("snapshot_dir"),
-            gate_type="ASTGate",
-            gate_config={"name": self.name, "failure_code": code},
-        )
-        return verdict
+        return self._finalize_verdict(verdict, candidate, call_kwargs=call_kwargs)
 
     @staticmethod
     def _extract_imports_from_source(source: str, parsed_ast: ast.AST | None = None) -> set[str]:
@@ -592,357 +774,174 @@ class ASTGate(BaseGate):
             return unwrapped
         return candidate
 
-    def evaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
-        from logitgate.cache import lookup_cached_verdict
-
-        hit = lookup_cached_verdict(
-            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
-        )
-        if hit is not None:
-            from logitgate.snapshot import persist_failure_snapshot
-            from logitgate.telemetry.sinks import emit_verdict_telemetry
-
-            raw_tags = kwargs.get("telemetry_tags")
-            merged_tags = dict(raw_tags) if isinstance(raw_tags, dict) else {}
-            merged_tags["cache_hit"] = True
-            hit_kwargs = {**kwargs, "telemetry_tags": merged_tags}
-            emit_verdict_telemetry(
-                hit,
-                candidate=candidate,
-                gate_name=self.name,
-                gate_type="ASTGate",
-                gate_sink=self.telemetry_sink,
-                call_kwargs=hit_kwargs,
-            )
-            if not hit.passed:
-                failure_code = hit.traces[0].failure_code if hit.traces else None
-                persist_failure_snapshot(
-                    verdict=hit,
-                    candidate=candidate,
-                    save_on_fail=bool(kwargs.get("save_on_fail", self.save_on_fail)),
-                    test_name=kwargs.get("test_name"),
-                    snapshot_dir=kwargs.get("snapshot_dir"),
-                    gate_type="ASTGate",
-                    gate_config={"name": self.name, "failure_code": failure_code},
-                )
-            return hit
-
-        t0 = time.perf_counter()
-        orig_candidate = candidate
-        raw_text_without_think = (
-            strip_reasoning_blocks(candidate) if isinstance(candidate, str) else None
-        )
-
-        if callable(self.normalize):
-            try:
-                candidate = self.normalize(candidate)
-            except Exception as ex:
-                return self._fail(
-                    f"Normalizer raised exception: {ex}",
-                    ASTFailureCode.CUSTOM_VALIDATOR_FAILED,
-                    t0,
-                    candidate=orig_candidate, call_kwargs=kwargs,
-                )
-        elif self.normalize:
-            candidate = normalize_candidate(candidate)
-
-        extracted_json_span: str | None = None
-        candidate_str = str(candidate)
-
-        # 0. Min / Max Length Checks
+    def _check_length(self, candidate_str: str) -> tuple[str, str, dict[str, Any] | None] | None:
         if self.min_length is not None and len(candidate_str) < self.min_length:
-            err = f"Artifact length {len(candidate_str)} is less than minimum required length {self.min_length}"
-            return self._fail(
-                err,
+            return (
+                f"Artifact length {len(candidate_str)} is less than minimum required length {self.min_length}",
                 ASTFailureCode.MIN_LENGTH_VIOLATION,
-                t0,
                 {"actual_length": len(candidate_str), "min_length": self.min_length},
-                candidate=orig_candidate, call_kwargs=kwargs,
             )
-
         if self.max_length is not None and len(candidate_str) > self.max_length:
-            err = f"Artifact length {len(candidate_str)} exceeds maximum allowed length {self.max_length}"
-            return self._fail(
-                err,
+            return (
+                f"Artifact length {len(candidate_str)} exceeds maximum allowed length {self.max_length}",
                 ASTFailureCode.MAX_LENGTH_VIOLATION,
-                t0,
                 {"actual_length": len(candidate_str), "max_length": self.max_length},
-                candidate=orig_candidate, call_kwargs=kwargs,
             )
+        return None
 
-        # 0b. JSON Schema Check
-        if self.json_schema is not None:
-            parsed_json: Any = None
-            prefer_obj = not (
-                isinstance(self.json_schema, dict)
-                and self.json_schema.get("type") in ("array", "string", "integer", "number", "boolean", "null")
-            )
-            if isinstance(candidate, (dict, list)):
-                parsed_json = candidate
-            elif isinstance(candidate, BaseModel):
-                parsed_json = (
-                    candidate
-                    if (
-                        isinstance(self.json_schema, type)
-                        and issubclass(self.json_schema, BaseModel)
-                        and isinstance(candidate, self.json_schema)
-                    )
-                    else candidate.model_dump()
+    def _check_json_schema(
+        self, candidate: Any
+    ) -> tuple[tuple[str, str, dict[str, Any] | None] | None, str | None]:
+        if self.json_schema is None:
+            return None, None
+
+        extracted_span: str | None = None
+        parsed_json: Any = None
+        prefer_obj = not (
+            isinstance(self.json_schema, dict)
+            and self.json_schema.get("type") in ("array", "string", "integer", "number", "boolean", "null")
+        )
+        if isinstance(candidate, (dict, list)):
+            parsed_json = candidate
+        elif isinstance(candidate, BaseModel):
+            parsed_json = (
+                candidate
+                if (
+                    isinstance(self.json_schema, type)
+                    and issubclass(self.json_schema, BaseModel)
+                    and isinstance(candidate, self.json_schema)
                 )
-            elif isinstance(candidate, str):
-                try:
-                    if self.normalize:
-                        parsed_json, extracted_json_span = _extract_json_with_span(
-                            candidate, prefer_object=prefer_obj
-                        )
-                    else:
-                        parsed_json = json.loads(candidate)
-                except (json.JSONDecodeError, RecursionError) as e:
-                    if isinstance(e, RecursionError):
-                        err = "Invalid JSON syntax: Maximum JSON nesting depth exceeded"
-                        return self._fail(err, ASTFailureCode.JSON_SYNTAX_ERROR, t0, candidate=orig_candidate, call_kwargs=kwargs)
-                    err = f"Invalid JSON syntax: {e}"
-                    return self._fail(
-                        err,
-                        ASTFailureCode.JSON_SYNTAX_ERROR,
-                        t0,
-                        {"lineno": e.lineno, "colno": e.colno},
-                        candidate=orig_candidate, call_kwargs=kwargs,
+                else candidate.model_dump()
+            )
+        elif isinstance(candidate, str):
+            try:
+                if self.normalize:
+                    parsed_json, extracted_span = _extract_json_with_span(
+                        candidate, prefer_object=prefer_obj
                     )
-            else:
-                err = f"Expected JSON string, dict, or list; got {type(candidate).__name__}"
-                return self._fail(err, ASTFailureCode.JSON_TYPE_ERROR, t0, candidate=orig_candidate, call_kwargs=kwargs)
+                else:
+                    parsed_json = json.loads(candidate)
+            except (json.JSONDecodeError, RecursionError) as e:
+                if isinstance(e, RecursionError):
+                    return (
+                        ("Invalid JSON syntax: Maximum JSON nesting depth exceeded", ASTFailureCode.JSON_SYNTAX_ERROR, None),
+                        None,
+                    )
+                return (
+                    (f"Invalid JSON syntax: {e}", ASTFailureCode.JSON_SYNTAX_ERROR, {"lineno": e.lineno, "colno": e.colno}),
+                    None,
+                )
+        else:
+            return (
+                (f"Expected JSON string, dict, or list; got {type(candidate).__name__}", ASTFailureCode.JSON_TYPE_ERROR, None),
+                None,
+            )
 
-            if isinstance(self.json_schema, type) and issubclass(self.json_schema, BaseModel):
-                try:
-                    self.json_schema.model_validate(parsed_json)
-                except (ValidationError, ValueError, TypeError) as e:
-                    err = f"JSON validation failed for schema {self.json_schema.__name__}: {e}"
-                    return self._fail(
-                        err,
+        if isinstance(self.json_schema, type) and issubclass(self.json_schema, BaseModel):
+            try:
+                self.json_schema.model_validate(parsed_json)
+            except (ValidationError, ValueError, TypeError) as e:
+                return (
+                    (
+                        f"JSON validation failed for schema {self.json_schema.__name__}: {e}",
                         ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
-                        t0,
                         {"schema": self.json_schema.__name__},
-                        candidate=orig_candidate, call_kwargs=kwargs,
-                    )
-            elif isinstance(self.json_schema, dict):
-                type_map: dict[str, type | tuple[type, ...]] = {
-                    "string": str,
-                    "integer": int,
-                    "number": (int, float),
-                    "boolean": bool,
-                    "array": list,
-                    "object": dict,
-                    "null": type(None),
-                }
-
-                def _matches_json_type(val: Any, expected_spec: Any) -> bool:
-                    if isinstance(expected_spec, str):
-                        if expected_spec not in type_map:
-                            return True
-                        if isinstance(val, bool) and expected_spec in ("integer", "number"):
-                            return False
-                        return isinstance(val, type_map[expected_spec])
-                    if isinstance(expected_spec, (list, tuple)):
-                        return any(_matches_json_type(val, item) for item in expected_spec)
-                    return True
-
-                is_standard_json_schema = any(
-                    k in self.json_schema
-                    for k in ("$schema", "properties", "required", "items", "additionalProperties")
-                ) or (
-                    set(self.json_schema.keys()) <= {"type", "title", "description", "enum"}
-                    and isinstance(self.json_schema.get("type"), (str, list, tuple))
+                    ),
+                    extracted_span,
                 )
+        elif isinstance(self.json_schema, dict):
+            err_info = _validate_dict_json_schema_detailed(parsed_json, self.json_schema)
+            if err_info is not None:
+                code, err, meta = err_info
+                return (err, code, meta), extracted_span
 
-                if is_standard_json_schema and "type" in self.json_schema:
-                    top_type = self.json_schema["type"]
-                    if not _matches_json_type(parsed_json, top_type):
-                        err = f"Expected JSON {top_type} for schema validation, got {type(parsed_json).__name__}"
-                        return self._fail(err, ASTFailureCode.JSON_TYPE_ERROR, t0, candidate=orig_candidate, call_kwargs=kwargs)
-                    if top_type == "array" and isinstance(parsed_json, list):
-                        items_spec = self.json_schema.get("items")
-                        if isinstance(items_spec, dict) and "type" in items_spec:
-                            item_type = items_spec["type"]
-                            for idx_item, elem in enumerate(parsed_json):
-                                if not _matches_json_type(elem, item_type):
-                                    err = f"Array item at index {idx_item} has invalid type: expected {item_type}, got {type(elem).__name__}"
-                                    return self._fail(
-                                        err,
-                                        ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
-                                        t0,
-                                        {"index": idx_item, "expected_type": item_type},
-                                        candidate=orig_candidate, call_kwargs=kwargs,
-                                    )
-                elif not isinstance(parsed_json, dict):
-                    err = f"Expected JSON object (dict) for schema validation, got {type(parsed_json).__name__}"
-                    return self._fail(err, ASTFailureCode.JSON_TYPE_ERROR, t0, candidate=orig_candidate, call_kwargs=kwargs)
+        return None, extracted_span
 
-                if isinstance(parsed_json, dict):
-                    required_keys = self.json_schema.get("required")
-                    if isinstance(required_keys, (list, tuple, set)):
-                        for req_key in required_keys:
-                            if req_key not in parsed_json:
-                                err = f"Missing required JSON key: '{req_key}'"
-                                return self._fail(
-                                    err,
-                                    ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
-                                    t0,
-                                    {"missing_key": req_key},
-                                    candidate=orig_candidate, call_kwargs=kwargs,
-                                )
+    def _check_syntax_and_imports(
+        self,
+        candidate: Any,
+        candidate_str: str,
+        raw_text_without_think: str | None,
+    ) -> tuple[str, str, dict[str, Any] | None] | None:
+        if not (self.syntax or self.forbidden_imports):
+            return None
 
-                    props = self.json_schema.get("properties")
-                    if isinstance(props, dict):
-                        for prop_name, prop_def in props.items():
-                            if prop_name in parsed_json and isinstance(prop_def, dict) and "type" in prop_def:
-                                expected_type_str = prop_def["type"]
-                                val = parsed_json[prop_name]
-                                if not _matches_json_type(val, expected_type_str):
-                                    err = f"Property '{prop_name}' has invalid type: expected {expected_type_str}, got {type(val).__name__}"
-                                    return self._fail(
-                                        err,
-                                        ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
-                                        t0,
-                                        {"property": prop_name, "expected_type": expected_type_str},
-                                        candidate=orig_candidate, call_kwargs=kwargs,
-                                    )
-                    elif not is_standard_json_schema:
-                        for key, expected in self.json_schema.items():
-                            if key not in parsed_json:
-                                err = f"Missing required JSON key: '{key}'"
-                                return self._fail(
-                                    err,
-                                    ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
-                                    t0,
-                                    {"missing_key": key},
-                                    candidate=orig_candidate, call_kwargs=kwargs,
-                                )
-                            val = parsed_json[key]
-                            if isinstance(expected, str) and expected in type_map:
-                                expected_type = type_map[expected]
-                                is_bool_for_num = isinstance(val, bool) and expected in ("integer", "number")
-                                if not isinstance(val, expected_type) or is_bool_for_num:
-                                    err = f"Key '{key}' expected type {expected}, got {type(val).__name__}"
-                                    return self._fail(
-                                        err,
-                                        ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
-                                        t0,
-                                        {"property": key, "expected_type": expected},
-                                        candidate=orig_candidate, call_kwargs=kwargs,
-                                    )
-                            elif isinstance(expected, type) and (
-                                not isinstance(val, expected)
-                                or (isinstance(val, bool) and expected in (int, float))
-                            ):
-                                err = f"Key '{key}' expected type {expected.__name__}, got {type(val).__name__}"
-                                return self._fail(
-                                    err,
-                                    ASTFailureCode.JSON_SCHEMA_VALIDATION_ERROR,
-                                    t0,
-                                    {"property": key, "expected_type": expected.__name__},
-                                    candidate=orig_candidate, call_kwargs=kwargs,
-                                )
-
-        # 1. Syntax Check
-        parsed_ast: ast.AST | None = None
         is_str_sequence = (
             isinstance(candidate, (list, tuple))
             and len(candidate) > 0
             and all(isinstance(elem, str) for elem in candidate)
         )
-
-        if self.syntax or self.forbidden_imports:
-            if is_str_sequence:
-                for idx, elem in enumerate(candidate):
-                    elem_ast: ast.AST | None = None
-                    try:
-                        elem_ast = ast.parse(elem)
-                    except SyntaxError as e:
-                        if self.syntax:
-                            err = f"Syntax error at line {e.lineno}, offset {e.offset}: {e.msg}"
-                            return self._fail(
-                                err,
-                                ASTFailureCode.SYNTAX_ERROR,
-                                t0,
-                                {"lineno": e.lineno, "offset": e.offset, "msg": e.msg, "index": idx},
-                                candidate=orig_candidate,
-                                call_kwargs=kwargs,
-                            )
-                    except (ValueError, RecursionError, MemoryError) as e:
-                        if self.syntax:
-                            err = f"Syntax error: {type(e).__name__}: {e}"
-                            return self._fail(
-                                err,
-                                ASTFailureCode.SYNTAX_ERROR,
-                                t0,
-                                {"msg": str(e), "index": idx},
-                                candidate=orig_candidate,
-                                call_kwargs=kwargs,
-                            )
-                    if self.forbidden_imports:
-                        elem_imports = self._extract_imports_from_source(elem, parsed_ast=elem_ast)
-                        for imp in sorted(elem_imports):
-                            for forbidden in self.forbidden_imports:
-                                if imp == forbidden or imp.startswith(f"{forbidden}."):
-                                    err = f"Forbidden import detected: '{imp}'"
-                                    return self._fail(
-                                        err,
-                                        ASTFailureCode.FORBIDDEN_IMPORT,
-                                        t0,
-                                        {"forbidden_import": imp, "index": idx},
-                                        candidate=orig_candidate,
-                                        call_kwargs=kwargs,
-                                    )
-            else:
+        if is_str_sequence:
+            for idx, elem in enumerate(candidate):
+                elem_ast: ast.AST | None = None
                 try:
-                    parsed_ast = ast.parse(candidate_str)
+                    elem_ast = ast.parse(elem)
                 except SyntaxError as e:
                     if self.syntax:
-                        err = f"Syntax error at line {e.lineno}, offset {e.offset}: {e.msg}"
-                        return self._fail(
-                            err,
+                        return (
+                            f"Syntax error at line {e.lineno}, offset {e.offset}: {e.msg}",
                             ASTFailureCode.SYNTAX_ERROR,
-                            t0,
-                            {"lineno": e.lineno, "offset": e.offset, "msg": e.msg},
-                            candidate=orig_candidate,
-                            call_kwargs=kwargs,
+                            {"lineno": e.lineno, "offset": e.offset, "msg": e.msg, "index": idx},
                         )
                 except (ValueError, RecursionError, MemoryError) as e:
                     if self.syntax:
-                        err = f"Syntax error: {type(e).__name__}: {e}"
-                        return self._fail(
-                            err,
+                        return (
+                            f"Syntax error: {type(e).__name__}: {e}",
                             ASTFailureCode.SYNTAX_ERROR,
-                            t0,
-                            {"msg": str(e)},
-                            candidate=orig_candidate,
-                            call_kwargs=kwargs,
+                            {"msg": str(e), "index": idx},
                         )
+                if self.forbidden_imports:
+                    elem_imports = self._extract_imports_from_source(elem, parsed_ast=elem_ast)
+                    for imp in sorted(elem_imports):
+                        for forbidden in self.forbidden_imports:
+                            if imp == forbidden or imp.startswith(f"{forbidden}."):
+                                return (
+                                    f"Forbidden import detected: '{imp}'",
+                                    ASTFailureCode.FORBIDDEN_IMPORT,
+                                    {"forbidden_import": imp, "index": idx},
+                                )
+            return None
 
-        # 2. Forbidden Imports
-        if self.forbidden_imports and not is_str_sequence:
+        parsed_ast: ast.AST | None = None
+        try:
+            parsed_ast = ast.parse(candidate_str)
+        except SyntaxError as e:
+            if self.syntax:
+                return (
+                    f"Syntax error at line {e.lineno}, offset {e.offset}: {e.msg}",
+                    ASTFailureCode.SYNTAX_ERROR,
+                    {"lineno": e.lineno, "offset": e.offset, "msg": e.msg},
+                )
+        except (ValueError, RecursionError, MemoryError) as e:
+            if self.syntax:
+                return (
+                    f"Syntax error: {type(e).__name__}: {e}",
+                    ASTFailureCode.SYNTAX_ERROR,
+                    {"msg": str(e)},
+                )
+
+        if self.forbidden_imports:
             found_imports = self._extract_imports_from_source(candidate_str, parsed_ast=parsed_ast)
             if self.normalize is True and raw_text_without_think and raw_text_without_think != candidate_str:
                 for match in _FENCED_BLOCK_RE.finditer(raw_text_without_think):
                     found_imports |= self._extract_imports_from_source(match.group(1).strip())
                 for match in _INLINE_FENCE_RE.finditer(raw_text_without_think):
                     found_imports |= self._extract_imports_from_source(match.group(1).strip())
-
             for imp in sorted(found_imports):
                 for forbidden in self.forbidden_imports:
                     if imp == forbidden or imp.startswith(f"{forbidden}."):
-                        err = f"Forbidden import detected: '{imp}'"
-                        return self._fail(
-                            err,
+                        return (
+                            f"Forbidden import detected: '{imp}'",
                             ASTFailureCode.FORBIDDEN_IMPORT,
-                            t0,
                             {"forbidden_import": imp},
-                            candidate=orig_candidate,
-                            call_kwargs=kwargs,
                         )
+        return None
 
-        # 3. Forbidden Patterns
+    def _check_patterns_and_sections(
+        self,
+        candidate_str: str,
+        raw_text_without_think: str | None,
+    ) -> tuple[str, str, dict[str, Any] | None] | None:
         pattern_haystack = (
             f"{candidate_str}\n{raw_text_without_think}"
             if (self.normalize is True and raw_text_without_think and raw_text_without_think != candidate_str)
@@ -951,17 +950,13 @@ class ASTGate(BaseGate):
         for pattern, compiled in self._forbidden_res:
             matched = bool(compiled.search(pattern_haystack)) if compiled else pattern in pattern_haystack
             if matched:
-                err = f"Forbidden pattern matched: '{pattern}'"
-                return self._fail(
-                    err,
+                return (
+                    f"Forbidden pattern matched: '{pattern}'",
                     ASTFailureCode.FORBIDDEN_PATTERN,
-                    t0,
                     {"pattern": pattern},
-                    candidate=orig_candidate, call_kwargs=kwargs,
                 )
 
-        # 4. Required Sections (literal match first: headers like "## Security (v2)" are not
-        # meant as regexes, and a literal hit is cheaper than a regex search anyway)
+        # Literal match first: headers like "## Security (v2)" are not meant as regexes.
         section_haystack = (
             f"{candidate_str}\n{raw_text_without_think}"
             if (self.normalize and raw_text_without_think)
@@ -970,69 +965,79 @@ class ASTGate(BaseGate):
         for section, compiled in self._required_res:
             has_section = section in section_haystack or bool(compiled and compiled.search(section_haystack))
             if not has_section:
-                err = f"Missing required section: '{section}'"
-                return self._fail(
-                    err,
+                return (
+                    f"Missing required section: '{section}'",
                     ASTFailureCode.MISSING_SECTION,
-                    t0,
                     {"missing_section": section},
-                    candidate=orig_candidate, call_kwargs=kwargs,
                 )
+        return None
 
-        # 5. Acyclic DAG Check
-        if self.acyclic_dag:
-            tasks_data: list[dict[str, Any]] | None = None
-            if isinstance(candidate, list):
-                tasks_data = candidate
-            elif isinstance(candidate, dict):
-                tasks_data = candidate["tasks"] if "tasks" in candidate else candidate.get("nodes")
-            elif isinstance(candidate, str):
-                try:
-                    if self.normalize:
-                        loaded, span = _extract_json_with_span(candidate)
-                        if extracted_json_span is None:
-                            extracted_json_span = span
-                    else:
-                        loaded = json.loads(candidate)
-                    if isinstance(loaded, list):
-                        tasks_data = loaded
-                    elif isinstance(loaded, dict):
-                        tasks_data = loaded["tasks"] if "tasks" in loaded else loaded.get("nodes")
-                except (json.JSONDecodeError, RecursionError):
-                    pass
+    def _check_dag(
+        self, candidate: Any
+    ) -> tuple[tuple[str, str, dict[str, Any] | None] | None, str | None]:
+        if not self.acyclic_dag:
+            return None, None
 
-            if tasks_data is None:
-                return self._fail(
+        extracted_span: str | None = None
+        tasks_data: list[dict[str, Any]] | None = None
+        if isinstance(candidate, list):
+            tasks_data = candidate
+        elif isinstance(candidate, dict):
+            tasks_data = candidate["tasks"] if "tasks" in candidate else candidate.get("nodes")
+        elif isinstance(candidate, str):
+            try:
+                if self.normalize:
+                    loaded, extracted_span = _extract_json_with_span(candidate)
+                else:
+                    loaded = json.loads(candidate)
+                if isinstance(loaded, list):
+                    tasks_data = loaded
+                elif isinstance(loaded, dict):
+                    tasks_data = loaded["tasks"] if "tasks" in loaded else loaded.get("nodes")
+            except (json.JSONDecodeError, RecursionError):
+                pass
+
+        if tasks_data is None:
+            return (
+                (
                     "Candidate does not contain a valid task list ('tasks' or 'nodes') for DAG verification",
                     ASTFailureCode.DAG_CYCLE_DETECTED,
-                    t0,
-                    candidate=orig_candidate, call_kwargs=kwargs,
-                )
-            dag_err = _detect_dag_cycle(tasks_data)
-            if dag_err:
-                return self._fail(
-                    dag_err,
-                    ASTFailureCode.DAG_CYCLE_DETECTED,
-                    t0,
-                    candidate=orig_candidate, call_kwargs=kwargs,
-                )
+                    None,
+                ),
+                extracted_span,
+            )
+        dag_err = _detect_dag_cycle(tasks_data)
+        if dag_err:
+            return (dag_err, ASTFailureCode.DAG_CYCLE_DETECTED, None), extracted_span
+        return None, extracted_span
 
-        # 6. Custom / BYO Validators
-        if self.validators:
-            for val_fn in self.validators:
-                val_ok, val_msg, val_span = self._run_validator(
-                    val_fn, candidate, normalized=bool(self.normalize)
-                )
-                if val_span is not None and extracted_json_span is None:
-                    extracted_json_span = val_span
-                if not val_ok:
-                    return self._fail(
-                        val_msg,
-                        ASTFailureCode.CUSTOM_VALIDATOR_FAILED,
-                        t0,
-                        candidate=orig_candidate, call_kwargs=kwargs,
-                    )
+    def _check_custom_validators(
+        self, candidate: Any
+    ) -> tuple[tuple[str, str, dict[str, Any] | None] | None, str | None]:
+        if not self.validators:
+            return None, None
 
+        extracted_span: str | None = None
+        for val_fn in self.validators:
+            val_ok, val_msg, val_span = self._run_validator(
+                val_fn, candidate, normalized=bool(self.normalize)
+            )
+            if val_span is not None and extracted_span is None:
+                extracted_span = val_span
+            if not val_ok:
+                return (val_msg, ASTFailureCode.CUSTOM_VALIDATOR_FAILED, None), extracted_span
+        return None, extracted_span
+
+    def _pass(
+        self,
+        t0: float,
+        *,
+        orig_candidate: Any,
+        candidate: Any,
+        raw_text_without_think: str | None,
+        extracted_json_span: str | None,
+        call_kwargs: dict[str, Any],
+    ) -> Verdict:
         if (
             self.normalize is True
             and raw_text_without_think is not None
@@ -1049,7 +1054,7 @@ class ASTGate(BaseGate):
             normalized_val = candidate
 
         has_norm = bool(self.normalize) or normalized_val is not orig_candidate
-        if isinstance(norm_out := kwargs.get("_normalized_out"), list):
+        if isinstance(norm_out := call_kwargs.get("_normalized_out"), list):
             norm_out.append(normalized_val)
 
         latency = (time.perf_counter() - t0) * 1000.0
@@ -1067,24 +1072,77 @@ class ASTGate(BaseGate):
             reason="All deterministic AST and contract checks passed.",
             traces=[trace],
         )
-        from logitgate.cache import store_cached_verdict
-        from logitgate.telemetry.sinks import emit_verdict_telemetry
-
-        store_cached_verdict(
-            self,
-            orig_candidate,
+        return self._finalize_verdict(
             verdict,
-            gate_cache=self.cache,
-            call_kwargs=kwargs,
+            orig_candidate,
+            call_kwargs=call_kwargs,
             has_normalized=has_norm,
             normalized_artifact=normalized_val if has_norm else None,
+            save_snapshot=False,
         )
-        return emit_verdict_telemetry(
-            verdict,
-            candidate=orig_candidate,
-            gate_name=self.name,
-            gate_type="ASTGate",
-            gate_sink=self.telemetry_sink,
+
+    def evaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
+        from logitgate.cache import lookup_cached_verdict
+
+        hit = lookup_cached_verdict(
+            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
+        )
+        if hit is not None:
+            return self._finalize_verdict(hit, candidate, call_kwargs=kwargs, cache_hit=True)
+
+        t0 = time.perf_counter()
+        orig_candidate = candidate
+        raw_text_without_think = (
+            strip_reasoning_blocks(candidate) if isinstance(candidate, str) else None
+        )
+
+        if callable(self.normalize):
+            try:
+                candidate = self.normalize(candidate)
+            except Exception as ex:
+                return self._fail(
+                    f"Normalizer raised exception: {ex}",
+                    ASTFailureCode.CUSTOM_VALIDATOR_FAILED,
+                    t0,
+                    candidate=orig_candidate,
+                    call_kwargs=kwargs,
+                )
+        elif self.normalize:
+            candidate = normalize_candidate(candidate)
+
+        candidate_str = str(candidate)
+
+        if (fail := self._check_length(candidate_str)) is not None:
+            return self._fail(fail[0], fail[1], t0, fail[2], candidate=orig_candidate, call_kwargs=kwargs)
+
+        fail, extracted_json_span = self._check_json_schema(candidate)
+        if fail is not None:
+            return self._fail(fail[0], fail[1], t0, fail[2], candidate=orig_candidate, call_kwargs=kwargs)
+
+        if (fail := self._check_syntax_and_imports(candidate, candidate_str, raw_text_without_think)) is not None:
+            return self._fail(fail[0], fail[1], t0, fail[2], candidate=orig_candidate, call_kwargs=kwargs)
+
+        if (fail := self._check_patterns_and_sections(candidate_str, raw_text_without_think)) is not None:
+            return self._fail(fail[0], fail[1], t0, fail[2], candidate=orig_candidate, call_kwargs=kwargs)
+
+        fail, dag_span = self._check_dag(candidate)
+        if fail is not None:
+            return self._fail(fail[0], fail[1], t0, fail[2], candidate=orig_candidate, call_kwargs=kwargs)
+        if extracted_json_span is None:
+            extracted_json_span = dag_span
+
+        fail, val_span = self._check_custom_validators(candidate)
+        if fail is not None:
+            return self._fail(fail[0], fail[1], t0, fail[2], candidate=orig_candidate, call_kwargs=kwargs)
+        if extracted_json_span is None:
+            extracted_json_span = val_span
+
+        return self._pass(
+            t0,
+            orig_candidate=orig_candidate,
+            candidate=candidate,
+            raw_text_without_think=raw_text_without_think,
+            extracted_json_span=extracted_json_span,
             call_kwargs=kwargs,
         )
 

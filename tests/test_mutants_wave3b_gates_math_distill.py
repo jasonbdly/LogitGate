@@ -109,10 +109,10 @@ def test_softmax_line47_total_zero_or_non_finite_fallback() -> None:
 # 3. logitgate.debiasing.permutation (Line 1208)
 # =============================================================================
 def test_permutation_line1208_flat_objective_best_temp_stability() -> None:
-    """AOR - -> + at line 1208: obj_val < best_obj - 1e-12 prevents updating best_temp on flat objective."""
+    """AOR - -> + in fit_calibration: obj_val < best_obj - 1e-12 prevents updating best_temp on flat objective."""
     with (
-        patch("logitgate.debiasing.permutation.math.log", return_value=0.0),
-        patch("logitgate.debiasing.permutation.combine_symmetric_log_odds", return_value=0.5),
+        patch("logitgate.calibration.temperature.math.log", return_value=0.0),
+        patch("logitgate.calibration.temperature.combine_symmetric_log_odds", return_value=0.5),
     ):
         samples = [(2.0, 2.0, 1), (-2.0, -2.0, 0)] * 5
         res = fit_calibration(samples, min_temp=0.1, max_temp=10.0)
@@ -364,11 +364,15 @@ def test_profile_line890_min_observed_samples_conjunction() -> None:
 # =============================================================================
 def test_rank_gate_line586_cycle_residual_guard_zero_division() -> None:
     """LCR and -> or at line 586: n >= 3 and pair_diffs prevents division by zero when pair_diffs is empty."""
+    from logitgate.gates.rank_gate import _BatchQueryResult
+
     rg = RankGate(rubric="test rubric", backend=MagicMock())
     entries: list[tuple[str, str]] = [("a", "cand a"), ("b", "cand b"), ("c", "cand c")]
     # Empty pairs with n=3 candidates: original sets cycle_res = 0.0.
     # Mutant with or enters computation and divides by len(pair_diffs)==0, raising ZeroDivisionError.
-    v = rg._compute_round_robin_verdict(entries, pairs=[], top_list=[], t0=0.0, call_kwargs={})
+    v = rg._compute_round_robin_verdict(
+        entries, pairs=[], batch=_BatchQueryResult(top_list=[]), t0=0.0, call_kwargs={}
+    )
     assert v.traces[-1].metadata.get("cycle_residual") == 0.0
 
 

@@ -25,14 +25,14 @@ from logitgate import (
     MultiRubricGate,
     VerdictCache,
     acompile_distillation_bundle,
-    compile_binary_prompt,
     emit_deployment_manifests,
     extract_logit_features,
-    gate_cache_fingerprint,
     prepare_symmetric_lora_examples,
     train_distillation_lora,
 )
+from logitgate.cache import gate_cache_fingerprint
 from logitgate.cli import main as cli_main
+from logitgate.debiasing.inversion import compile_binary_prompt
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SPLIT_A_PATH = REPO_ROOT / "benchmarks" / "data" / "cal_distill_80.json"

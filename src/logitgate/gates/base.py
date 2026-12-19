@@ -45,11 +45,7 @@ def _make_batch_error_verdict(
 ) -> Verdict:
     latency = (time.perf_counter() - t0) * 1000.0
     err_msg = f"{type(exc).__name__}: {exc}"
-    status = (
-        getattr(DecisionStatus, "ABSTAINED", DecisionStatus.AMBIGUOUS)
-        if on_error == "abstain"
-        else DecisionStatus.FAILED
-    )
+    status = DecisionStatus.AMBIGUOUS if on_error == "abstain" else DecisionStatus.FAILED
     trace = LayerTrace(
         layer_name=gate.name,
         status=status,
@@ -58,7 +54,7 @@ def _make_batch_error_verdict(
         failure_code="BATCH_EVAL_ERROR" if on_error == "fail" else None,
         metadata={"abstained_reason": err_msg} if on_error == "abstain" else {},
     )
-    verdict = Verdict(
+    return Verdict(
         status=status,
         passed=False,
         probability=0.0 if on_error == "fail" else None,
@@ -68,9 +64,6 @@ def _make_batch_error_verdict(
         reason=err_msg,
         traces=[trace],
     )
-    if on_error == "abstain":
-        object.__setattr__(verdict, "abstained_reason", err_msg)
-    return verdict
 
 
 def _safe_close(obj: Any) -> None:
@@ -224,77 +217,142 @@ class BaseGate(abc.ABC):
             return list(await asyncio.gather(*[_sem_eval(c) for c in candidates]))
         return list(await asyncio.gather(*[_eval_one(c) for c in candidates]))
 
+    def _iter_owned_resources(self) -> list[Any]:
+        """Collects unique owned child gates, backends, caches, and sinks for teardown."""
+        resources: list[Any] = []
+        seen: set[int] = set()
+
+        def _add(obj: Any) -> None:
+            if obj is not None and id(obj) not in seen:
+                seen.add(id(obj))
+                resources.append(obj)
+
+        for attr, default_owned in (
+            ("rank_gate", True),
+            ("pre_gate", False),
+            ("post_gate", False),
+            ("_gate", True),
+        ):
+            if getattr(self, f"_owns_{attr.lstrip('_')}", default_owned):
+                _add(getattr(self, attr, None))
+
+        if getattr(self, "_owns_gates", True):
+            for child in getattr(self, "gates", ()) or ():
+                _add(child)
+
+        for flag, attr in (
+            ("_owns_backend", "backend"),
+            ("_owns_sidecar_backend", "sidecar_backend"),
+            ("_owns_cache", "cache"),
+            ("_owns_sink", "telemetry_sink"),
+        ):
+            if getattr(self, flag, False):
+                _add(getattr(self, attr, None))
+
+        return resources
+
     def close(self) -> None:
-        """Safely close any owned resources (backend, cache, child gates). Idempotent."""
+        """Safely close any owned resources (backend, sidecar, cache, sink, child gates). Idempotent."""
         if getattr(self, "_is_closed", False):
             return
         self._is_closed = True
-
-        # Close child gates if present
-        closed_children: set[int] = set()
-        for child_attr in ("rank_gate", "pre_gate", "post_gate", "_gate"):
-            child = getattr(self, child_attr, None)
-            if child is not None and id(child) not in closed_children:
-                closed_children.add(id(child))
-                _safe_close(child)
-        for child in getattr(self, "gates", ()) or ():
-            if child is not None and id(child) not in closed_children:
-                closed_children.add(id(child))
-                _safe_close(child)
-
-        # Close backend if this gate owns it
-        if getattr(self, "_owns_backend", False):
-            backend = getattr(self, "backend", None)
-            if backend is not None:
-                _safe_close(backend)
-
-        # Close cache if this gate owns it
-        if getattr(self, "_owns_cache", False):
-            cache = getattr(self, "cache", None)
-            if cache is not None:
-                _safe_close(cache)
-
-        # Close telemetry sink if this gate owns it
-        if getattr(self, "_owns_sink", False):
-            sink = getattr(self, "telemetry_sink", None)
-            if sink is not None:
-                _safe_close(sink)
+        for resource in self._iter_owned_resources():
+            _safe_close(resource)
 
     async def aclose(self) -> None:
         """Safely and asynchronously close any owned resources. Idempotent."""
         if getattr(self, "_is_closed", False):
             return
         self._is_closed = True
+        for resource in self._iter_owned_resources():
+            await _safe_aclose(resource)
 
-        # Close child gates if present
-        closed_children: set[int] = set()
-        for child_attr in ("rank_gate", "pre_gate", "post_gate", "_gate"):
-            child = getattr(self, child_attr, None)
-            if child is not None and id(child) not in closed_children:
-                closed_children.add(id(child))
-                await _safe_aclose(child)
-        for child in getattr(self, "gates", ()) or ():
-            if child is not None and id(child) not in closed_children:
-                closed_children.add(id(child))
-                await _safe_aclose(child)
+    def _finalize_verdict(
+        self,
+        verdict: Verdict,
+        candidate: Any,
+        *,
+        call_kwargs: Mapping[str, Any] | None = None,
+        rubric_text: str | None = None,
+        cache_hit: bool = False,
+        has_normalized: bool = False,
+        normalized_artifact: Any = None,
+        store_in_cache: bool = True,
+        emit_telemetry: bool = True,
+        save_snapshot: bool = True,
+        fast_pathed: bool = False,
+        escalated: bool = False,
+        teacher_model: str | None = None,
+        teacher_passed: bool | None = None,
+        model_override: str | None = None,
+        backend_override: Any = None,
+    ) -> Verdict:
+        """Single exit path for cache writes, telemetry emission, and failure snapshots."""
+        kwargs_dict: dict[str, Any] = dict(call_kwargs) if call_kwargs else {}
 
-        # Close backend if this gate owns it
-        if getattr(self, "_owns_backend", False):
-            backend = getattr(self, "backend", None)
-            if backend is not None:
-                await _safe_aclose(backend)
+        if store_in_cache and not cache_hit:
+            from logitgate.cache import store_cached_verdict
 
-        # Close cache if this gate owns it
-        if getattr(self, "_owns_cache", False):
-            cache = getattr(self, "cache", None)
-            if cache is not None:
-                await _safe_aclose(cache)
+            store_cached_verdict(
+                self,
+                candidate,
+                verdict,
+                gate_cache=getattr(self, "cache", None),
+                call_kwargs=kwargs_dict,
+                has_normalized=has_normalized,
+                normalized_artifact=normalized_artifact,
+            )
 
-        # Close telemetry sink if this gate owns it
-        if getattr(self, "_owns_sink", False):
-            sink = getattr(self, "telemetry_sink", None)
-            if sink is not None:
-                await _safe_aclose(sink)
+        if emit_telemetry:
+            from logitgate.telemetry.sinks import emit_verdict_telemetry
+
+            telem_kwargs = kwargs_dict
+            if cache_hit:
+                raw_tags = kwargs_dict.get("telemetry_tags")
+                merged_tags = dict(raw_tags) if isinstance(raw_tags, Mapping) else {}
+                merged_tags["cache_hit"] = "true"
+                telem_kwargs = {**kwargs_dict, "telemetry_tags": merged_tags}
+
+            eff_backend = backend_override if backend_override is not None else getattr(self, "backend", None)
+            eff_model = model_override if model_override is not None else getattr(eff_backend, "model", None)
+            verdict = emit_verdict_telemetry(
+                verdict,
+                candidate=candidate,
+                gate_name=self.name,
+                gate_type=type(self).__name__,
+                rubric=rubric_text,
+                model=eff_model,
+                backend=eff_backend,
+                gate_sink=getattr(self, "telemetry_sink", None),
+                call_kwargs=telem_kwargs,
+                fast_pathed=fast_pathed,
+                escalated=escalated,
+                teacher_model=teacher_model,
+                teacher_passed=teacher_passed,
+            )
+
+        if save_snapshot:
+            from logitgate.snapshot import persist_failure_snapshot
+
+            eff_save = kwargs_dict.get("save_on_fail")
+            if eff_save is None:
+                eff_save = getattr(self, "save_on_fail", None)
+            verdict = persist_failure_snapshot(
+                verdict,
+                candidate=candidate,
+                rubric=rubric_text,
+                gate_type=type(self).__name__,
+                gate_config=self.replay_config(),
+                save_on_fail=eff_save,
+                test_name=kwargs_dict.get("test_name"),
+                snapshot_dir=kwargs_dict.get("snapshot_dir"),
+            )
+
+        return verdict
+
+    def cache_fingerprint(self) -> dict[str, Any] | None:
+        """Optional polymorphic cache fingerprint override; returns ``None`` to use default."""
+        return None
 
     def __enter__(self) -> Self:
         return self

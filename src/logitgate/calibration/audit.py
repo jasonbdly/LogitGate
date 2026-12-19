@@ -11,24 +11,25 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
-import stat
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from logitgate._io import read_regular_text_nofollow
 from logitgate.calibration.conformal import (
     load_calibration_dataset,
     min_samples_per_class,
 )
+from logitgate.debiasing.softmax import compute_auroc
 from logitgate.exceptions import CalibrationError
 
 _MAX_AUDIT_DATASET_BYTES = 32 * 1024 * 1024  # 32 MiB cap for local dataset files
 _TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
 _WS_RE = re.compile(r"\s+")
+_PADDING_ARTIFACT_RE = re.compile(r"(?: {2,}[.。}!?]\s*\Z|\.{4,}\s*\Z)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,10 +204,31 @@ def _parse_bool_label(raw_label: Any) -> bool | None:
     return bool(raw_label)
 
 
-def _extract_case_from_mapping(item: Mapping[str, Any]) -> _NormalizedCase | None:
-    rubric = str(
-        item.get("rubric") or item.get("question") or item.get("instruction") or ""
-    ).strip()
+def _extract_case_metadata(
+    item: Mapping[str, Any],
+    *,
+    include_id_fallback: bool = True,
+) -> tuple[str | None, str | None, str | None]:
+    """Extracts optional ``(domain, quad_id, variant)`` tags from a dataset item."""
+    raw_dom = item.get("domain") or item.get("family")
+    domain = str(raw_dom).strip() if raw_dom is not None and str(raw_dom).strip() else None
+    raw_quad = (item.get("quad_id") or item.get("id")) if include_id_fallback else item.get("quad_id")
+    quad_id = str(raw_quad).strip() if raw_quad is not None and str(raw_quad).strip() else None
+    raw_var = item.get("variant") or item.get("trajectory_type")
+    variant = str(raw_var).strip() if raw_var is not None and str(raw_var).strip() else None
+    return domain, quad_id, variant
+
+
+def _extract_rubric_and_candidate(
+    item: Mapping[str, Any],
+    *,
+    prefer_question: bool = False,
+) -> tuple[str, str]:
+    """Extracts normalized ``(rubric, candidate)`` text strings from a dataset item."""
+    if prefer_question:
+        rubric = str(item.get("question") or item.get("rubric") or item.get("instruction") or "").strip()
+    else:
+        rubric = str(item.get("rubric") or item.get("question") or item.get("instruction") or "").strip()
     raw_cand: Any = None
     for cand_key in ("candidate", "actual_output", "output", "response", "text"):
         if item.get(cand_key) is not None:
@@ -215,22 +237,24 @@ def _extract_case_from_mapping(item: Mapping[str, Any]) -> _NormalizedCase | Non
     if raw_cand is None and isinstance(item.get("chunks"), list):
         raw_cand = "".join(str(ch) for ch in item["chunks"])
     if raw_cand is None:
-        return None
+        return rubric, ""
     candidate = (
         json.dumps(raw_cand) if isinstance(raw_cand, (dict, list)) else str(raw_cand)
     ).strip()
+    return rubric, candidate
+
+
+def _extract_case_from_mapping(item: Mapping[str, Any]) -> _NormalizedCase | None:
+    rubric, candidate = _extract_rubric_and_candidate(item)
+    if not rubric or not candidate:
+        return None
     raw_label = item.get("label", item.get("ground_truth", item.get("expected", None)))
     if raw_label is None:
         raw_label = item.get("passed", item.get("pass", None))
     label = _parse_bool_label(raw_label)
-    if label is None or not rubric or not candidate:
+    if label is None:
         return None
-    raw_dom = item.get("domain") or item.get("family")
-    domain = str(raw_dom).strip() if raw_dom is not None and str(raw_dom).strip() else None
-    raw_quad = item.get("quad_id")
-    quad_id = str(raw_quad).strip() if raw_quad is not None and str(raw_quad).strip() else None
-    raw_var = item.get("variant") or item.get("trajectory_type")
-    variant = str(raw_var).strip() if raw_var is not None and str(raw_var).strip() else None
+    domain, quad_id, variant = _extract_case_metadata(item, include_id_fallback=False)
     return _NormalizedCase(
         rubric=rubric,
         candidate=candidate,
@@ -280,13 +304,7 @@ def _extract_pairwise_cases(item: Mapping[str, Any]) -> list[_NormalizedCase]:
     else:
         return []
 
-    raw_dom = item.get("domain") or item.get("family")
-    domain = str(raw_dom).strip() if raw_dom is not None and str(raw_dom).strip() else None
-    raw_quad = item.get("quad_id") or item.get("id")
-    quad_id = str(raw_quad).strip() if raw_quad is not None and str(raw_quad).strip() else None
-    raw_var = item.get("variant") or item.get("trajectory_type")
-    variant = str(raw_var).strip() if raw_var is not None and str(raw_var).strip() else None
-
+    domain, quad_id, variant = _extract_case_metadata(item, include_id_fallback=True)
     return [
         _NormalizedCase(rubric=rubric, candidate=w_text, label=True, domain=domain, quad_id=quad_id, variant=variant),
         _NormalizedCase(rubric=rubric, candidate=l_text, label=False, domain=domain, quad_id=quad_id, variant=variant),
@@ -338,8 +356,7 @@ def _extract_cases_from_mapping_root(parsed: Mapping[str, Any], path_desc: str) 
                 if nc is not None:
                     out.append(nc)
                 else:
-                    rubric = str(raw_item.get("question") or raw_item.get("rubric") or raw_item.get("instruction") or "").strip()
-                    cand = str(raw_item.get("candidate") or raw_item.get("actual_output") or raw_item.get("output") or raw_item.get("response") or raw_item.get("text") or "").strip()
+                    rubric, cand = _extract_rubric_and_candidate(raw_item, prefer_question=True)
                     exp = raw_item.get("expected_choice", raw_item.get("expected"))
                     opts = raw_item.get("options")
                     if isinstance(opts, Mapping) and opts:
@@ -351,21 +368,18 @@ def _extract_cases_from_mapping_root(parsed: Mapping[str, Any], path_desc: str) 
                     else:
                         lbl = False
                     if rubric and cand:
-                        raw_dom = raw_item.get("domain") or raw_item.get("family")
-                        domain = str(raw_dom).strip() if raw_dom is not None and str(raw_dom).strip() else None
-                        raw_quad = raw_item.get("quad_id") or raw_item.get("id")
-                        quad_id = str(raw_quad).strip() if raw_quad is not None and str(raw_quad).strip() else None
-                        raw_var = raw_item.get("variant") or raw_item.get("trajectory_type")
-                        variant = str(raw_var).strip() if raw_var is not None and str(raw_var).strip() else None
-                        out.append(_NormalizedCase(
-                            rubric=rubric,
-                            candidate=cand,
-                            label=lbl,
-                            domain=domain,
-                            quad_id=quad_id,
-                            variant=variant,
-                            projected=True,
-                        ))
+                        domain, quad_id, variant = _extract_case_metadata(raw_item, include_id_fallback=True)
+                        out.append(
+                            _NormalizedCase(
+                                rubric=rubric,
+                                candidate=cand,
+                                label=lbl,
+                                domain=domain,
+                                quad_id=quad_id,
+                                variant=variant,
+                                projected=True,
+                            )
+                        )
 
         sg_items = parsed.get("score_gate_items", [])
         if isinstance(sg_items, Sequence) and not isinstance(sg_items, (str, bytes)):
@@ -376,8 +390,7 @@ def _extract_cases_from_mapping_root(parsed: Mapping[str, Any], path_desc: str) 
                 if nc is not None:
                     out.append(nc)
                 else:
-                    rubric = str(raw_item.get("rubric") or raw_item.get("question") or raw_item.get("instruction") or "").strip()
-                    cand = str(raw_item.get("candidate") or raw_item.get("actual_output") or raw_item.get("output") or raw_item.get("response") or raw_item.get("text") or "").strip()
+                    rubric, cand = _extract_rubric_and_candidate(raw_item)
                     tier = str(raw_item.get("tier") or "").strip().lower()
                     band = raw_item.get("expected_band")
                     if tier in ("high", "pass"):
@@ -389,21 +402,18 @@ def _extract_cases_from_mapping_root(parsed: Mapping[str, Any], path_desc: str) 
                     else:
                         lbl = False
                     if rubric and cand:
-                        raw_dom = raw_item.get("domain") or raw_item.get("family")
-                        domain = str(raw_dom).strip() if raw_dom is not None and str(raw_dom).strip() else None
-                        raw_quad = raw_item.get("quad_id") or raw_item.get("id")
-                        quad_id = str(raw_quad).strip() if raw_quad is not None and str(raw_quad).strip() else None
-                        raw_var = raw_item.get("variant") or raw_item.get("trajectory_type")
-                        variant = str(raw_var).strip() if raw_var is not None and str(raw_var).strip() else None
-                        out.append(_NormalizedCase(
-                            rubric=rubric,
-                            candidate=cand,
-                            label=lbl,
-                            domain=domain,
-                            quad_id=quad_id,
-                            variant=variant,
-                            projected=True,
-                        ))
+                        domain, quad_id, variant = _extract_case_metadata(raw_item, include_id_fallback=True)
+                        out.append(
+                            _NormalizedCase(
+                                rubric=rubric,
+                                candidate=cand,
+                                label=lbl,
+                                domain=domain,
+                                quad_id=quad_id,
+                                variant=variant,
+                                projected=True,
+                            )
+                        )
 
     # 4. Standard keys: test_cases, samples, cases, data
     standard_items = (
@@ -430,20 +440,18 @@ def _extract_cases_from_mapping_root(parsed: Mapping[str, Any], path_desc: str) 
 def _load_normalized_cases(source: Any, *, default_label: str = "in_memory") -> tuple[list[_NormalizedCase], str]:
     if isinstance(source, (str, Path)):
         p = Path(source)
+        if p.is_symlink():
+            raise CalibrationError(f"Refusing to audit dataset through symlink: {p}")
         if not p.exists():
             raise FileNotFoundError(f"Dataset file not found: {p}")
-        st = os.lstat(p)
-        if stat.S_ISLNK(st.st_mode):
-            raise CalibrationError(f"Refusing to audit dataset through symlink: {p}")
-        if not stat.S_ISREG(st.st_mode):
-            raise CalibrationError(f"Dataset path is not a regular file: {p}")
-        if st.st_size > _MAX_AUDIT_DATASET_BYTES:
-            raise CalibrationError(
-                f"Dataset file exceeds {_MAX_AUDIT_DATASET_BYTES} byte limit: {p}"
-            )
         suffix = p.suffix.lower()
         if suffix in (".json", ".jsonl"):
-            text = p.read_text(encoding="utf-8")
+            text = read_regular_text_nofollow(
+                p,
+                artifact_name="Dataset",
+                max_bytes=_MAX_AUDIT_DATASET_BYTES,
+                exc_cls=CalibrationError,
+            )
             out: list[_NormalizedCase] = []
             if suffix == ".jsonl":
                 raw_items = [
@@ -535,25 +543,8 @@ def _load_normalized_cases(source: Any, *, default_label: str = "in_memory") -> 
 
 def _compute_exact_auroc(scores: Sequence[float], labels: Sequence[bool]) -> float:
     """Exact tie-aware Mann-Whitney U AUROC in O(N log N) time."""
-    n_pos = sum(1 for y in labels if y)
-    n_neg = len(labels) - n_pos
-    if n_pos == 0 or n_neg == 0:
-        return 0.5
-    paired = sorted(zip(scores, labels, strict=True), key=lambda xy: xy[0])
-    n = len(paired)
-    rank_sum_pos = 0.0
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and paired[j][0] == paired[i][0]:
-            j += 1
-        # 1-based average rank for tied block [i, j)
-        avg_rank = 0.5 * ((i + 1) + j)
-        pos_in_tie = sum(1 for k in range(i, j) if paired[k][1])
-        rank_sum_pos += pos_in_tie * avg_rank
-        i = j
-    u_stat = rank_sum_pos - 0.5 * n_pos * (n_pos + 1)
-    return round(u_stat / float(n_pos * n_neg), 4)
+    val = compute_auroc(scores, labels)
+    return round(val, 4) if val is not None else 0.5
 
 
 def _compute_lexical_loo_accuracy(cases: Sequence[_NormalizedCase]) -> float:
@@ -635,6 +626,126 @@ def _word_shingles(text: str, k: int = 3) -> frozenset[str]:
     return frozenset(" ".join(words[i : i + k]) for i in range(len(words) - k + 1))
 
 
+def _compute_length_stats(
+    cases: Sequence[_NormalizedCase],
+    pos: Sequence[_NormalizedCase],
+    neg: Sequence[_NormalizedCase],
+) -> tuple[float, float, float, float, float, float, float]:
+    """Computes pass/fail mean char/word lengths, relative differences, and length AUROC."""
+    pos_chars = [float(len(c.candidate)) for c in pos]
+    neg_chars = [float(len(c.candidate)) for c in neg]
+    pos_words = [float(len(c.candidate.split())) for c in pos]
+    neg_words = [float(len(c.candidate.split())) for c in neg]
+
+    pos_mean_c = sum(pos_chars) / len(pos_chars) if pos_chars else 0.0
+    neg_mean_c = sum(neg_chars) / len(neg_chars) if neg_chars else 0.0
+    char_rel = (
+        abs(pos_mean_c - neg_mean_c) / max(pos_mean_c, neg_mean_c, 1.0)
+        if (pos_chars and neg_chars)
+        else 0.0
+    )
+
+    pos_mean_w = sum(pos_words) / len(pos_words) if pos_words else 0.0
+    neg_mean_w = sum(neg_words) / len(neg_words) if neg_words else 0.0
+    word_rel = (
+        abs(pos_mean_w - neg_mean_w) / max(pos_mean_w, neg_mean_w, 1.0)
+        if (pos_words and neg_words)
+        else 0.0
+    )
+
+    len_auroc = _compute_exact_auroc(
+        [float(len(c.candidate)) for c in cases],
+        [c.label for c in cases],
+    )
+    return pos_mean_c, neg_mean_c, char_rel, pos_mean_w, neg_mean_w, word_rel, len_auroc
+
+
+def _compute_domain_stats(
+    cases: Sequence[_NormalizedCase],
+) -> tuple[dict[str, int], dict[str, float], dict[str, int]]:
+    """Aggregates per-domain counts, per-domain char length parity, and quad variant counts."""
+    domain_counts: Counter[str] = Counter()
+    domain_pos_c: dict[str, list[float]] = {}
+    domain_neg_c: dict[str, list[float]] = {}
+    variant_counts: Counter[str] = Counter()
+    for c in cases:
+        if c.domain is not None:
+            domain_counts[c.domain] += 1
+            if c.label:
+                domain_pos_c.setdefault(c.domain, []).append(float(len(c.candidate)))
+            else:
+                domain_neg_c.setdefault(c.domain, []).append(float(len(c.candidate)))
+        if c.variant is not None:
+            variant_counts[c.variant] += 1
+
+    per_dom_rel: dict[str, float] = {}
+    for dom in sorted(domain_counts):
+        dp = domain_pos_c.get(dom, [])
+        dn = domain_neg_c.get(dom, [])
+        if dp and dn:
+            mp = sum(dp) / len(dp)
+            mn = sum(dn) / len(dn)
+            per_dom_rel[dom] = round(abs(mp - mn) / max(mp, mn, 1.0), 4)
+
+    return dict(sorted(domain_counts.items())), per_dom_rel, dict(sorted(variant_counts.items()))
+
+
+def _synthesize_audit_warnings(
+    cases: Sequence[_NormalizedCase],
+    *,
+    n_pos: int,
+    n_neg: int,
+    pos_rate: float,
+    holds_010: bool,
+    pos_mean_c: float,
+    neg_mean_c: float,
+    char_rel: float,
+    len_auroc: float,
+    lex_acc: float,
+    dup_cands: int,
+    max_char_rel_diff: float,
+    max_length_auroc_dev: float,
+    max_lexical_loo_accuracy: float,
+) -> tuple[str, ...]:
+    """Synthesizes human-readable dataset integrity, shortcut, and padding warnings."""
+    n = len(cases)
+    warnings: list[str] = []
+    if any(c.projected for c in cases):
+        warnings.append("Multi-class/ordinal schema projected to binary halves for length/duplicate audit")
+    if n_pos == 0 or n_neg == 0:
+        warnings.append("Single-class dataset: requires both positive and negative cases.")
+    elif abs(pos_rate - 0.5) > 0.20:
+        warnings.append(
+            f"Class imbalance detected: positive_rate={pos_rate:.1%} (pass={n_pos}, fail={n_neg})."
+        )
+    if not holds_010:
+        req_010 = min_samples_per_class(0.10)
+        warnings.append(
+            f"Conformal guarantee at alpha=0.10 requires >= {req_010} cases per class "
+            f"(have pass={n_pos}, fail={n_neg})."
+        )
+    if char_rel > max_char_rel_diff or abs(len_auroc - 0.5) > max_length_auroc_dev:
+        warnings.append(
+            f"Length confounder detected: pass mean={pos_mean_c:.1f} chars vs fail mean={neg_mean_c:.1f} "
+            f"chars (rel_diff={char_rel:.1%}, length_auroc={len_auroc:.4f})."
+        )
+    if n >= 20 and lex_acc > max_lexical_loo_accuracy:
+        warnings.append(
+            f"Surface lexical shortcut detected: rubric-blind unigram LOO accuracy is {lex_acc:.1%} "
+            f"(> {max_lexical_loo_accuracy:.0%}). Add lexical-trap hard positives and polite hard negatives."
+        )
+    if dup_cands > 0:
+        warnings.append(f"Found {dup_cands} duplicate candidate string(s) within dataset.")
+
+    padded_count = sum(1 for c in cases if _PADDING_ARTIFACT_RE.search(c.candidate) is not None)
+    if padded_count > 0:
+        warnings.append(
+            f"Artificial length-padding artifact detected in {padded_count} candidate(s) "
+            "(trailing multi-space before closing punctuation or repeated dot runs)."
+        )
+    return tuple(warnings)
+
+
 def audit_benchmark_dataset(
     source: Any,
     *,
@@ -664,98 +775,38 @@ def audit_benchmark_dataset(
     holds_010 = min_cls >= min_samples_per_class(0.10)
     holds_005 = min_cls >= min_samples_per_class(0.05)
 
-    pos_chars = [float(len(c.candidate)) for c in pos]
-    neg_chars = [float(len(c.candidate)) for c in neg]
-    pos_words = [float(len(c.candidate.split())) for c in pos]
-    neg_words = [float(len(c.candidate.split())) for c in neg]
-
-    pos_mean_c = sum(pos_chars) / len(pos_chars) if pos_chars else 0.0
-    neg_mean_c = sum(neg_chars) / len(neg_chars) if neg_chars else 0.0
-    char_rel = (
-        abs(pos_mean_c - neg_mean_c) / max(pos_mean_c, neg_mean_c, 1.0)
-        if (pos_chars and neg_chars)
-        else 0.0
-    )
-
-    pos_mean_w = sum(pos_words) / len(pos_words) if pos_words else 0.0
-    neg_mean_w = sum(neg_words) / len(neg_words) if neg_words else 0.0
-    word_rel = (
-        abs(pos_mean_w - neg_mean_w) / max(pos_mean_w, neg_mean_w, 1.0)
-        if (pos_words and neg_words)
-        else 0.0
-    )
-
-    len_auroc = _compute_exact_auroc(
-        [float(len(c.candidate)) for c in cases],
-        [c.label for c in cases],
-    )
+    (
+        pos_mean_c,
+        neg_mean_c,
+        char_rel,
+        pos_mean_w,
+        neg_mean_w,
+        word_rel,
+        len_auroc,
+    ) = _compute_length_stats(cases, pos, neg)
     lex_acc = _compute_lexical_loo_accuracy(cases)
 
     unique_rubrics = len({_norm_ws(c.rubric) for c in cases})
     norm_cands = [_norm_ws(c.candidate) for c in cases]
     dup_cands = len(norm_cands) - len(set(norm_cands))
+    domains, per_dom_rel, quad_variants = _compute_domain_stats(cases)
 
-    domain_counts: Counter[str] = Counter()
-    domain_pos_c: dict[str, list[float]] = {}
-    domain_neg_c: dict[str, list[float]] = {}
-    variant_counts: Counter[str] = Counter()
-    for c in cases:
-        if c.domain is not None:
-            domain_counts[c.domain] += 1
-            if c.label:
-                domain_pos_c.setdefault(c.domain, []).append(float(len(c.candidate)))
-            else:
-                domain_neg_c.setdefault(c.domain, []).append(float(len(c.candidate)))
-        if c.variant is not None:
-            variant_counts[c.variant] += 1
-
-    per_dom_rel: dict[str, float] = {}
-    for dom in sorted(domain_counts):
-        dp = domain_pos_c.get(dom, [])
-        dn = domain_neg_c.get(dom, [])
-        if dp and dn:
-            mp = sum(dp) / len(dp)
-            mn = sum(dn) / len(dn)
-            per_dom_rel[dom] = round(abs(mp - mn) / max(mp, mn, 1.0), 4)
-
-    warnings: list[str] = []
-    if any(c.projected for c in cases):
-        warnings.append("Multi-class/ordinal schema projected to binary halves for length/duplicate audit")
-    if n_pos == 0 or n_neg == 0:
-        warnings.append("Single-class dataset: requires both positive and negative cases.")
-    elif abs(pos_rate - 0.5) > 0.20:
-        warnings.append(
-            f"Class imbalance detected: positive_rate={pos_rate:.1%} (pass={n_pos}, fail={n_neg})."
-        )
-    if not holds_010:
-        req_010 = min_samples_per_class(0.10)
-        warnings.append(
-            f"Conformal guarantee at alpha=0.10 requires >= {req_010} cases per class "
-            f"(have pass={n_pos}, fail={n_neg})."
-        )
-    if char_rel > max_char_rel_diff or abs(len_auroc - 0.5) > max_length_auroc_dev:
-        warnings.append(
-            f"Length confounder detected: pass mean={pos_mean_c:.1f} chars vs fail mean={neg_mean_c:.1f} "
-            f"chars (rel_diff={char_rel:.1%}, length_auroc={len_auroc:.4f})."
-        )
-    if n >= 20 and lex_acc > max_lexical_loo_accuracy:
-        warnings.append(
-            f"Surface lexical shortcut detected: rubric-blind unigram LOO accuracy is {lex_acc:.1%} "
-            f"(> {max_lexical_loo_accuracy:.0%}). Add lexical-trap hard positives and polite hard negatives."
-        )
-    if dup_cands > 0:
-        warnings.append(f"Found {dup_cands} duplicate candidate string(s) within dataset.")
-
-    padded_count = sum(
-        1
-        for c in cases
-        if re.search(r"(?: {2,}[.。}!?]\s*\Z|\.{4,}\s*\Z)", c.candidate) is not None
+    warnings = _synthesize_audit_warnings(
+        cases,
+        n_pos=n_pos,
+        n_neg=n_neg,
+        pos_rate=pos_rate,
+        holds_010=holds_010,
+        pos_mean_c=pos_mean_c,
+        neg_mean_c=neg_mean_c,
+        char_rel=char_rel,
+        len_auroc=len_auroc,
+        lex_acc=lex_acc,
+        dup_cands=dup_cands,
+        max_char_rel_diff=max_char_rel_diff,
+        max_length_auroc_dev=max_length_auroc_dev,
+        max_lexical_loo_accuracy=max_lexical_loo_accuracy,
     )
-    if padded_count > 0:
-        warnings.append(
-            f"Artificial length-padding artifact detected in {padded_count} candidate(s) "
-            "(trailing multi-space before closing punctuation or repeated dot runs)."
-        )
 
     return DatasetAuditReport(
         source=eff_label,
@@ -776,10 +827,10 @@ def audit_benchmark_dataset(
         lexical_loo_accuracy=lex_acc,
         unique_rubrics=unique_rubrics,
         duplicate_candidates=dup_cands,
-        domains=dict(sorted(domain_counts.items())),
+        domains=domains,
         per_domain_char_rel_diff=per_dom_rel,
-        quad_variants=dict(sorted(variant_counts.items())),
-        warnings=tuple(warnings),
+        quad_variants=quad_variants,
+        warnings=warnings,
     )
 
 

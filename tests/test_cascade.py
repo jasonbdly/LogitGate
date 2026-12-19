@@ -139,7 +139,7 @@ def test_cascade_middle_gate_failure() -> None:
 
     # ScoreGate fails (returns score 1.0 < 3.5)
     score_backend = StubBackend(logprob_responses=[[{"token": "1", "logprob": 0.0}]])
-    score_gate = ScoreGate("Quality", threshold=3.5, backend=score_backend)
+    score_gate = ScoreGate("Quality", pass_threshold=3.5, backend=score_backend)
     ast_gate = ASTGate(syntax=True)
 
     cascade = score_gate >> ast_gate

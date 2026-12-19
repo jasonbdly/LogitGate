@@ -73,6 +73,15 @@ class ContractViolationError(LogitGateError, ValueError):
     """Raised when an AST or ContractGate encounters an unrecoverable structural violation."""
 
 
+class ToolCallNormalizationError(LogitGateError, ValueError):
+    """Raised when a tool-call payload cannot be parsed into a valid ``ToolCall``."""
+
+    def __init__(self, code: object, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
 class CacheWarning(UserWarning):
     """Emitted when a persistent VerdictCache encounters a non-fatal storage warning."""
 

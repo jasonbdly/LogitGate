@@ -710,28 +710,30 @@ def test_config_defaults_property_setters_none_handling() -> None:
 
 
 def test_config_set_verdict_cache_and_sink_ownership_mutants(tmp_path: Path) -> None:
-    """Kills line 292 (is not -> is) and line 317 (and -> or)."""
-    # Line 292: replacing owned cache with a new cache must close old owned cache
+    """Kills slot ownership mutants for cache_slot and telemetry_slot."""
+    from logitgate.config import _ConfigState
+
     old_cache = MagicMock(spec=VerdictCache)
     new_cache = MagicMock(spec=VerdictCache)
 
-    with patch("logitgate.config._state") as mock_state:
-        mock_state.owned_cache = old_cache
-        mock_state.cache = old_cache
+    state = _ConfigState()
+    state.cache_slot.assign(old_cache, owns_new=True)
+    with (
+        patch("logitgate.config._state", state),
+        patch("logitgate.cache.resolve_verdict_cache", return_value=new_cache),
+    ):
+        _set_verdict_cache(str(tmp_path / "cache2.db"))
+        assert old_cache.close.called
 
-        with patch("logitgate.cache.resolve_verdict_cache", return_value=new_cache):
-            _set_verdict_cache(str(tmp_path / "cache2.db"))
-            assert old_cache.close.called
-
-    # Line 317: owns_new and isinstance(resolved, TelemetrySink)
     # When val is an existing sink instance (owns_new is False), owned_telemetry_sink must NOT be set!
     existing_sink = MagicMock(spec=TelemetrySink)
-    with patch("logitgate.config._state") as mock_state2:
-        mock_state2.owned_telemetry_sink = None
-        with patch("logitgate.telemetry.sinks.resolve_telemetry_sink", return_value=existing_sink):
-            _set_telemetry_sink(existing_sink)
-            # If line 317 mutated (and -> or), owned_telemetry_sink would incorrectly be assigned existing_sink!
-            assert mock_state2.owned_telemetry_sink is None
+    state2 = _ConfigState()
+    with (
+        patch("logitgate.config._state", state2),
+        patch("logitgate.telemetry.sinks.resolve_telemetry_sink", return_value=existing_sink),
+    ):
+        _set_telemetry_sink(existing_sink)
+        assert state2.owned_telemetry_sink is None
 
 
 def test_config_configure_validation_and_threshold_mutants(tmp_path: Path) -> None:
@@ -807,10 +809,10 @@ def test_deepeval_fallback_classes_or_mutants() -> None:
             break
 
     if code_obj is None:
-        p = Path(__file__).resolve().parent.parent / "src" / "logitgate" / "integrations" / "deepeval.py"
+        p = Path(__file__).resolve().parent.parent / "src" / "logitgate" / "integrations" / "_deepeval_stubs.py"
         code_obj = compile(p.read_text(encoding="utf-8"), str(p), "exec")
 
-    ns: dict[str, Any] = {"__name__": "logitgate.integrations.deepeval"}
+    ns: dict[str, Any] = {"__name__": "logitgate.integrations._deepeval_stubs"}
     with patch.dict(
         sys.modules,
         {
@@ -948,7 +950,7 @@ def test_deepeval_system_one_decide_probability_and_choice_mutants() -> None:
         triggered_layer="LogitGate",
         total_latency_ms=2.0,
     )
-    with patch.object(LogitGate, "evaluate_batch", return_value=[v_b1, v_b2]):
+    with patch.object(LogitGate, "evaluate_rubrics", return_value=[v_b1, v_b2]):
         ans, _ = metric.decide(
             "candidate",
             {
@@ -996,6 +998,7 @@ async def test_deepeval_system_one_a_decide_mutants() -> None:
     )
     with (
         patch("logitgate.debiasing.permutation.has_known_or_cached_temperature", return_value=True),
+        patch("logitgate.calibration.temperature.has_known_or_cached_temperature", return_value=True),
         patch("logitgate.gates.logit_gate._lazy_calibrate_async") as mock_lazy2,
         patch.object(LogitGate, "aevaluate", return_value=v_dummy),
     ):
@@ -1035,7 +1038,7 @@ async def test_deepeval_system_one_a_decide_mutants() -> None:
         triggered_layer="LogitGate",
         total_latency_ms=2.0,
     )
-    with patch.object(LogitGate, "aevaluate_batch", return_value=[v_b1, v_b2]):
+    with patch.object(LogitGate, "aevaluate_rubrics", return_value=[v_b1, v_b2]):
         ans_b, _ = await metric.a_decide(
             "candidate",
             {

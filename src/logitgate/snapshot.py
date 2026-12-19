@@ -1,19 +1,21 @@
 from __future__ import annotations
 
-import contextlib
 import hashlib
+import inspect
 import json
 import os
 import re
 import sys
-import tempfile
 import threading
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, model_validator
 
+from logitgate._io import atomic_write_json_nofollow
 from logitgate.backends.base import (
     GenerativeBackend,
     LogitBackend,
@@ -23,6 +25,9 @@ from logitgate.backends.base import (
 from logitgate.config import get_default_snapshot_dir
 from logitgate.exceptions import ConfigurationError
 from logitgate.models import DecisionStatus, LayerTrace, Verdict
+
+if TYPE_CHECKING:
+    from logitgate.gates.base import BaseGate
 
 __all__ = [
     "VerdictSnapshot",
@@ -41,28 +46,47 @@ def _compute_snapshot_id(timestamp: str, rubric: str, candidate: Any) -> str:
 _MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Writes text to a temporary file in the same directory and atomically replaces `path`."""
-    if path.is_symlink() or path.parent.is_symlink():
-        raise ConfigurationError(f"Refusing to write VerdictSnapshot through symlink: '{path}'")
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    fd_owned = True
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            fd_owned = False
-            handle.write(content)
-            handle.flush()
-        if path.is_symlink():
-            raise ConfigurationError(f"Refusing to overwrite symlink VerdictSnapshot: '{path}'")
-        os.replace(tmp_path, path)
-    except BaseException:
-        if fd_owned:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
+@dataclass(frozen=True, slots=True)
+class _ReplayHandle:
+    """Typed replay gate container tracking all owned backend resources for clean teardown."""
+
+    gate: BaseGate
+    owned_backends: tuple[Any, ...] = ()
+
+    def close(self) -> None:
+        for backend in self.owned_backends:
+            close_fn = getattr(backend, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    async def aclose(self) -> None:
+        for backend in self.owned_backends:
+            aclose_fn = getattr(backend, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
+                continue
+            close_fn = getattr(backend, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+
+def _collect_owned_backends(
+    primary: Any | None,
+    *child_handles: _ReplayHandle | None,
+) -> tuple[Any, ...]:
+    owned: list[Any] = []
+    seen_ids: set[int] = set()
+    if primary is not None:
+        owned.append(primary)
+        seen_ids.add(id(primary))
+    for handle in child_handles:
+        if handle is None:
+            continue
+        for backend in handle.owned_backends:
+            if backend is not None and id(backend) not in seen_ids:
+                owned.append(backend)
+                seen_ids.add(id(backend))
+    return tuple(owned)
 
 
 _snapshot_lock = threading.RLock()
@@ -119,9 +143,9 @@ def persist_failure_snapshot(
     if verdict.passed:
         return verdict
 
-    from logitgate.config import get_default_save_failures
+    from logitgate.config import get_default_save_on_fail
 
-    should_save = save_on_fail if save_on_fail is not None else get_default_save_failures()
+    should_save = save_on_fail if save_on_fail is not None else get_default_save_on_fail()
     if not should_save:
         emit_hint = False
         with _snapshot_lock:
@@ -287,7 +311,6 @@ class VerdictSnapshot(BaseModel):
         fail_{timestamp_compact}_{test_slug}_{snapshot_id}.json, and updates latest.json in that directory.
         """
         target_dir = Path(directory) if directory is not None else Path(get_default_snapshot_dir())
-        target_dir.mkdir(parents=True, exist_ok=True)
 
         try:
             dt = datetime.fromisoformat(self.timestamp.replace("Z", "+00:00"))
@@ -304,11 +327,11 @@ class VerdictSnapshot(BaseModel):
         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(self.snapshot_id)).strip("_")[:32] or "snap"
         filename = f"fail_{ts_compact}_{test_slug}_{safe_id}.json"
         file_path = target_dir / filename
-        content = self.model_dump_json(indent=2, fallback=str)
-        _atomic_write_text(file_path, content)
+        payload = self.model_dump(mode="json", fallback=str)
+        atomic_write_json_nofollow(file_path, payload, artifact_name="VerdictSnapshot")
 
         latest_path = target_dir / "latest.json"
-        _atomic_write_text(latest_path, content)
+        atomic_write_json_nofollow(latest_path, payload, artifact_name="VerdictSnapshot")
 
         return file_path
 
@@ -393,377 +416,22 @@ class VerdictSnapshot(BaseModel):
         gate_kwargs: dict[str, Any],
         effective_backend: Any,
         effective_model: str | None,
-    ) -> tuple[Any, bool]:
-        """Constructs the gate instance and ownership flag shared by `replay` and `areplay`."""
-        from logitgate.gates.logit_gate import (
-            ChoiceGate,
-            LogitGate,
-            MultiRubricGate,
-            ScoreGate,
-        )
-
+    ) -> _ReplayHandle:
+        """Constructs the typed replay handle shared by `replay` and `areplay`."""
         gate_type = gate_kwargs.get("gate_type")
-        owns_logit_backend = not isinstance(effective_backend, LogitBackend)
-
-        if gate_type == "ASTGate":
-            from logitgate.gates.ast_gate import ASTGate
-
-            ast_allowed = {
-                "syntax",
-                "json_schema",
-                "required_sections",
-                "forbidden_patterns",
-                "required_patterns",
-                "forbidden_imports",
-                "max_length",
-                "min_length",
-                "normalize",
-                "name",
-            }
-            ast_init = {k: v for k, v in gate_kwargs.items() if k in ast_allowed}
-            return ASTGate(**ast_init), False
-
-        if gate_type == "ToolCallGate":
-            from logitgate.gates.tool_call_gate import ToolCallGate
-
-            tool_allowed = {
-                "allowed_tools",
-                "blocked_tools",
-                "tool_schemas",
-                "allowed_roots",
-                "allowed_hosts",
-                "block_path_traversal",
-                "block_ssrf",
-                "block_destructive_commands",
-                "block_destructive_sql",
-                "max_calls",
-                "check_intent",
-                "intent_rubric",
-                "user_intent",
-                "pass_threshold",
-                "fail_threshold",
-                "symmetric_debiasing",
-                "on_unsupported_logprobs",
-                "sidecar_backend",
-                "name",
-            }
-            tool_init = {k: v for k, v in gate_kwargs.items() if k in tool_allowed}
-            if tool_init.get("check_intent"):
-                if "intent_rubric" not in tool_init and self.rubric:
-                    tool_init["intent_rubric"] = self.rubric
-                return (
-                    ToolCallGate(
-                        backend=effective_backend,
-                        model=effective_model,
-                        **tool_init,
-                    ),
-                    owns_logit_backend,
-                )
-            return ToolCallGate(**tool_init), False
-
-        profile_spec = gate_kwargs.get("calibration_profile")
-        if profile_spec is None:
-            profile_spec = gate_kwargs.get("profile")
-        reconstructed_profile = None
-        if profile_spec is not None:
-            from logitgate.calibration.profile import CalibrationProfile
-
-            if isinstance(profile_spec, CalibrationProfile):
-                reconstructed_profile = profile_spec
-            elif isinstance(profile_spec, dict):
-                reconstructed_profile = CalibrationProfile.model_validate(profile_spec)
-            elif isinstance(profile_spec, (str, Path)):
-                reconstructed_profile = CalibrationProfile.load(profile_spec)
-
-        bundle_spec = gate_kwargs.get("distillation_bundle")
-        reconstructed_bundle = None
-        if bundle_spec is not None:
-            from logitgate.distill.bundle import DistillationBundle
-
-            if isinstance(bundle_spec, DistillationBundle):
-                reconstructed_bundle = bundle_spec
-            elif isinstance(bundle_spec, dict):
-                reconstructed_bundle = DistillationBundle.model_validate(bundle_spec)
-            elif isinstance(bundle_spec, (str, Path)):
-                reconstructed_bundle = DistillationBundle.load(bundle_spec)
-
-        if gate_type == "JudgeGate":
-            from logitgate.gates.judge_gate import JudgeGate
-
-            judge_allowed = {
-                "context",
-                "query",
-                "max_tokens",
-                "think",
-                "symmetric_debiasing",
-                "logit_temperature",
-                "name",
-            }
-            judge_init = {k: v for k, v in gate_kwargs.items() if k in judge_allowed}
-            judge_owns = not isinstance(effective_backend, GenerativeBackend)
-            return (
-                JudgeGate(
-                    rubric=self.rubric,
-                    backend=effective_backend,
-                    model=effective_model,
-                    trigger="always",
-                    **judge_init,
-                ),
-                judge_owns,
+        if gate_type == "Cascade" and not (
+            isinstance(gate_kwargs.get("layers"), list) and gate_kwargs["layers"]
+        ):
+            gate_type = None
+        builder = _REPLAY_GATE_BUILDERS.get(gate_type) if isinstance(gate_type, str) else None
+        if builder is None:
+            rubrics = gate_kwargs.get("rubrics")
+            builder = (
+                _build_multi_rubric_replay
+                if isinstance(rubrics, list) and rubrics
+                else _build_logit_replay
             )
-
-        if gate_type == "ScoreGate":
-            score_allowed = {
-                "context",
-                "query",
-                "on_unsupported_logprobs",
-                "sidecar_backend",
-                "sidecar_model",
-                "min_score",
-                "max_score",
-                "threshold",
-                "fail_threshold",
-                "max_score_std",
-                "symmetric_debiasing",
-                "query_first",
-                "logit_temperature",
-                "warm_prefix",
-                "name",
-            }
-            score_init = {k: v for k, v in gate_kwargs.items() if k in score_allowed}
-            if reconstructed_profile is not None:
-                score_init["profile"] = reconstructed_profile
-            return (
-                ScoreGate(
-                    rubric=self.rubric,
-                    backend=effective_backend,
-                    model=effective_model,
-                    **score_init,
-                ),
-                owns_logit_backend,
-            )
-
-        if gate_type == "ChoiceGate":
-            options = gate_kwargs.get("options")
-            if not isinstance(options, dict) or len(options) < 2:
-                raise ValueError("ChoiceGate snapshot is missing valid 'options' metadata for replay")
-            choice_allowed = {
-                "context",
-                "query",
-                "on_unsupported_logprobs",
-                "sidecar_backend",
-                "sidecar_model",
-                "symmetric_debiasing",
-                "permutation_mode",
-                "query_first",
-                "logit_temperature",
-                "min_confidence",
-                "min_margin",
-                "warm_prefix",
-                "name",
-            }
-            choice_init = {k: v for k, v in gate_kwargs.items() if k in choice_allowed}
-            if reconstructed_profile is not None:
-                choice_init["profile"] = reconstructed_profile
-            return (
-                ChoiceGate(
-                    question=gate_kwargs.get("question") or self.rubric,
-                    options=options,
-                    backend=effective_backend,
-                    model=effective_model,
-                    **choice_init,
-                ),
-                owns_logit_backend,
-            )
-
-        if gate_type in ("RankGate", "BestOfNGate"):
-            from logitgate.gates.rank_gate import BestOfNGate, RankGate
-
-            rank_allowed = {
-                "mode",
-                "context",
-                "symmetric_debiasing",
-                "permutation_mode",
-                "query_first",
-                "logit_temperature",
-                "min_confidence",
-                "min_margin",
-                "max_positional_bias",
-                "warm_prefix",
-                "name",
-            }
-            rank_init = {k: v for k, v in gate_kwargs.items() if k in rank_allowed}
-            if gate_type == "RankGate":
-                return (
-                    RankGate(
-                        rubric=self.rubric,
-                        backend=effective_backend,
-                        model=effective_model,
-                        **rank_init,
-                    ),
-                    owns_logit_backend,
-                )
-
-            def _rebuild_child(cfg: Any) -> tuple[Any | None, bool]:
-                if not isinstance(cfg, dict):
-                    return None, False
-                c_is_judge = cfg.get("gate_type") == "JudgeGate"
-                if isinstance(effective_backend, (LogitBackend, GenerativeBackend)) and (
-                    isinstance(effective_backend, GenerativeBackend)
-                    if c_is_judge
-                    else isinstance(effective_backend, LogitBackend)
-                ):
-                    c_backend: Any = effective_backend
-                    c_model: str | None = effective_model
-                else:
-                    hint = effective_backend if isinstance(effective_backend, str) else None
-                    c_backend, c_model = self._resolve_replay_backend_and_model(
-                        hint, effective_model, cfg, prefer_judge=c_is_judge
-                    )
-                return self._build_replay_gate(cfg, c_backend, c_model)
-
-            pre_gate: Any = None
-            owns_pre = False
-            post_gate: Any = None
-            owns_post = False
-            try:
-                pre_gate, owns_pre = _rebuild_child(gate_kwargs.get("pre_gate_config"))
-                post_gate, owns_post = _rebuild_child(gate_kwargs.get("post_gate_config"))
-                best_gate = BestOfNGate(
-                    rubric=self.rubric,
-                    backend=effective_backend,
-                    model=effective_model,
-                    pre_gate=pre_gate,
-                    post_gate=post_gate,
-                    **rank_init,
-                )
-            except BaseException:
-                for child, owns_child in ((post_gate, owns_post), (pre_gate, owns_pre)):
-                    if child is not None and owns_child:
-                        c_b = getattr(child, "backend", None)
-                        if c_b is not None:
-                            c_b.close()
-                raise
-
-            extra_backends: list[Any] = []
-            for child, owns_child in ((pre_gate, owns_pre), (post_gate, owns_post)):
-                if child is not None and owns_child:
-                    c_b = getattr(child, "backend", None)
-                    if c_b is not None and c_b is not best_gate.backend and c_b not in extra_backends:
-                        extra_backends.append(c_b)
-                    for nested_b in getattr(child, "_replay_extra_backends", ()):
-                        if nested_b is not best_gate.backend and nested_b not in extra_backends:
-                            extra_backends.append(nested_b)
-            best_gate._replay_extra_backends = extra_backends  # type: ignore[attr-defined]
-            return best_gate, owns_logit_backend
-
-        if gate_type == "Cascade" and isinstance(gate_kwargs.get("layers"), list) and gate_kwargs["layers"]:
-            from logitgate.cascade import Cascade
-
-            layers_cfg = gate_kwargs["layers"]
-            rebuilt_layers: list[Any] = []
-            built_children: list[tuple[Any, bool]] = []
-            try:
-                for layer_cfg in layers_cfg:
-                    if not isinstance(layer_cfg, dict):
-                        continue
-                    c_is_judge = layer_cfg.get("gate_type") == "JudgeGate"
-                    if isinstance(effective_backend, (LogitBackend, GenerativeBackend)) and (
-                        isinstance(effective_backend, GenerativeBackend)
-                        if c_is_judge
-                        else isinstance(effective_backend, LogitBackend)
-                    ):
-                        c_backend = effective_backend
-                        c_model = effective_model
-                    else:
-                        hint = effective_backend if isinstance(effective_backend, str) else None
-                        c_backend, c_model = self._resolve_replay_backend_and_model(
-                            hint, effective_model, layer_cfg, prefer_judge=c_is_judge
-                        )
-                    child_gate, child_owns = self._build_replay_gate(layer_cfg, c_backend, c_model)
-                    built_children.append((child_gate, child_owns))
-                    rebuilt_layers.append(child_gate)
-
-                if not rebuilt_layers:
-                    raise ValueError("Cascade snapshot 'layers' contains no valid gate configs")
-
-                cascade_gate = Cascade(
-                    gates=rebuilt_layers,
-                    rubric=self.rubric,
-                    save_failures=False,
-                    context=gate_kwargs.get("context"),
-                    query=gate_kwargs.get("query"),
-                    on_unsupported_logprobs=gate_kwargs.get("on_unsupported_logprobs", "raise"),
-                    sidecar_backend=gate_kwargs.get("sidecar_backend"),
-                    sidecar_model=gate_kwargs.get("sidecar_model"),
-                )
-            except BaseException:
-                for child, owns_child in reversed(built_children):
-                    if child is not None and owns_child:
-                        c_b = getattr(child, "backend", None)
-                        if c_b is not None and hasattr(c_b, "close"):
-                            c_b.close()
-                raise
-
-            extra_backends = []
-            for child, owns_child in built_children:
-                if child is not None and owns_child:
-                    c_b = getattr(child, "backend", None)
-                    if c_b is not None and c_b not in extra_backends:
-                        extra_backends.append(c_b)
-                    for nested_b in getattr(child, "_replay_extra_backends", ()):
-                        if nested_b not in extra_backends:
-                            extra_backends.append(nested_b)
-            cascade_gate._replay_extra_backends = extra_backends
-            return cascade_gate, owns_logit_backend
-
-        allowed_keys = {
-            "context",
-            "query",
-            "on_unsupported_logprobs",
-            "sidecar_backend",
-            "sidecar_model",
-            "pass_threshold",
-            "fail_threshold",
-            "symmetric_debiasing",
-            "query_first",
-            "logit_temperature",
-            "max_positional_bias",
-            "warm_prefix",
-            "preset",
-            "name",
-        }
-        init_kwargs = {k: v for k, v in gate_kwargs.items() if k in allowed_keys}
-        if reconstructed_profile is not None:
-            init_kwargs["profile"] = reconstructed_profile
-
-        rubrics = gate_kwargs.get("rubrics")
-        if isinstance(rubrics, list) and rubrics:
-            if reconstructed_bundle is not None:
-                init_kwargs["distillation_bundle"] = reconstructed_bundle
-            return (
-                MultiRubricGate(
-                    rubrics=rubrics,
-                    backend=effective_backend,
-                    model=effective_model,
-                    fail_fast=bool(gate_kwargs.get("fail_fast", False)),
-                    **init_kwargs,
-                ),
-                owns_logit_backend,
-            )
-
-        if reconstructed_bundle is not None:
-            init_kwargs["distillation_bundle"] = reconstructed_bundle
-
-        return (
-            LogitGate(
-                rubric=self.rubric,
-                backend=effective_backend,
-                model=effective_model,
-                **init_kwargs,
-            ),
-            owns_logit_backend,
-        )
+        return builder(self, gate_kwargs, effective_backend, effective_model)
 
     def replay(
         self,
@@ -778,23 +446,16 @@ class VerdictSnapshot(BaseModel):
         effective_backend, effective_model = self._resolve_replay_backend_and_model(
             backend, model, gate_kwargs
         )
-        gate, owns_backend = self._build_replay_gate(gate_kwargs, effective_backend, effective_model)
+        handle = self._build_replay_gate(gate_kwargs, effective_backend, effective_model)
         try:
-            return cast(
-                Verdict,
-                gate.evaluate(
-                    self.candidate,
-                    save_on_fail=False,
-                    _suppress_telemetry=True,
-                    _bypass_cache=True,
-                ),
+            return handle.gate.evaluate(
+                self.candidate,
+                save_on_fail=False,
+                _suppress_telemetry=True,
+                _bypass_cache=True,
             )
         finally:
-            if owns_backend and getattr(gate, "backend", None) is not None:
-                gate.backend.close()
-            for extra_backend in getattr(gate, "_replay_extra_backends", ()):
-                if not (owns_backend and extra_backend is getattr(gate, "backend", None)):
-                    extra_backend.close()
+            handle.close()
 
     async def areplay(
         self,
@@ -806,23 +467,16 @@ class VerdictSnapshot(BaseModel):
         effective_backend, effective_model = self._resolve_replay_backend_and_model(
             backend, model, gate_kwargs
         )
-        gate, owns_backend = self._build_replay_gate(gate_kwargs, effective_backend, effective_model)
+        handle = self._build_replay_gate(gate_kwargs, effective_backend, effective_model)
         try:
-            return cast(
-                Verdict,
-                await gate.aevaluate(
-                    self.candidate,
-                    save_on_fail=False,
-                    _suppress_telemetry=True,
-                    _bypass_cache=True,
-                ),
+            return await handle.gate.aevaluate(
+                self.candidate,
+                save_on_fail=False,
+                _suppress_telemetry=True,
+                _bypass_cache=True,
             )
         finally:
-            if owns_backend and getattr(gate, "backend", None) is not None:
-                await gate.backend.aclose()
-            for extra_backend in getattr(gate, "_replay_extra_backends", ()):
-                if not (owns_backend and extra_backend is getattr(gate, "backend", None)):
-                    await extra_backend.aclose()
+            await handle.aclose()
 
     def _merge_explained_verdict(self, judge: Any, judge_verdict: Verdict) -> Verdict:
         combined_traces = list(self.verdict.traces) + list(judge_verdict.traces)
@@ -954,3 +608,485 @@ class VerdictSnapshot(BaseModel):
             if owns_backend:
                 await judge.backend.aclose()
         return self._merge_explained_verdict(judge, judge_verdict)
+
+
+_AST_REPLAY_KEYS: frozenset[str] = frozenset({
+    "syntax",
+    "json_schema",
+    "required_sections",
+    "forbidden_patterns",
+    "required_patterns",
+    "forbidden_imports",
+    "acyclic_dag",
+    "max_length",
+    "min_length",
+    "normalize",
+    "name",
+})
+
+_TOOL_CALL_REPLAY_KEYS: frozenset[str] = frozenset({
+    "allowed_tools",
+    "blocked_tools",
+    "tool_schemas",
+    "allowed_roots",
+    "allowed_hosts",
+    "block_path_traversal",
+    "block_ssrf",
+    "block_destructive_commands",
+    "block_destructive_sql",
+    "max_calls",
+    "check_intent",
+    "intent_rubric",
+    "user_intent",
+    "pass_threshold",
+    "fail_threshold",
+    "symmetric_debiasing",
+    "on_unsupported_logprobs",
+    "sidecar_backend",
+    "name",
+})
+
+_JUDGE_REPLAY_KEYS: frozenset[str] = frozenset({
+    "context",
+    "query",
+    "max_tokens",
+    "think",
+    "symmetric_debiasing",
+    "logit_temperature",
+    "name",
+})
+
+_SCORE_REPLAY_KEYS: frozenset[str] = frozenset({
+    "context",
+    "query",
+    "on_unsupported_logprobs",
+    "sidecar_backend",
+    "sidecar_model",
+    "min_score",
+    "max_score",
+    "fail_threshold",
+    "max_score_std",
+    "symmetric_debiasing",
+    "query_first",
+    "logit_temperature",
+    "warm_prefix",
+    "name",
+})
+
+_CHOICE_REPLAY_KEYS: frozenset[str] = frozenset({
+    "context",
+    "query",
+    "on_unsupported_logprobs",
+    "sidecar_backend",
+    "sidecar_model",
+    "symmetric_debiasing",
+    "permutation_mode",
+    "query_first",
+    "logit_temperature",
+    "min_confidence",
+    "min_margin",
+    "pass_choices",
+    "warm_prefix",
+    "name",
+})
+
+_RANK_REPLAY_KEYS: frozenset[str] = frozenset({
+    "mode",
+    "context",
+    "symmetric_debiasing",
+    "permutation_mode",
+    "query_first",
+    "logit_temperature",
+    "min_confidence",
+    "min_margin",
+    "max_positional_bias",
+    "warm_prefix",
+    "name",
+})
+
+_LOGIT_REPLAY_KEYS: frozenset[str] = frozenset({
+    "context",
+    "query",
+    "on_unsupported_logprobs",
+    "sidecar_backend",
+    "sidecar_model",
+    "pass_threshold",
+    "fail_threshold",
+    "symmetric_debiasing",
+    "query_first",
+    "logit_temperature",
+    "max_positional_bias",
+    "warm_prefix",
+    "preset",
+    "name",
+})
+
+
+def _reconstruct_profile(gate_kwargs: dict[str, Any]) -> Any:
+    profile_spec = gate_kwargs.get("calibration_profile")
+    if profile_spec is None:
+        profile_spec = gate_kwargs.get("profile")
+    if profile_spec is None:
+        return None
+    from logitgate.calibration.profile import CalibrationProfile
+
+    if isinstance(profile_spec, CalibrationProfile):
+        return profile_spec
+    if isinstance(profile_spec, dict):
+        return CalibrationProfile.model_validate(profile_spec)
+    if isinstance(profile_spec, (str, Path)):
+        return CalibrationProfile.load(profile_spec)
+    return None
+
+
+def _reconstruct_bundle(gate_kwargs: dict[str, Any]) -> Any:
+    bundle_spec = gate_kwargs.get("distillation_bundle")
+    if bundle_spec is None:
+        return None
+    from logitgate.distill.bundle import DistillationBundle
+
+    if isinstance(bundle_spec, DistillationBundle):
+        return bundle_spec
+    if isinstance(bundle_spec, dict):
+        return DistillationBundle.model_validate(bundle_spec)
+    if isinstance(bundle_spec, (str, Path)):
+        return DistillationBundle.load(bundle_spec)
+    return None
+
+
+def _rebuild_child_gate(
+    snapshot: VerdictSnapshot,
+    cfg: Any,
+    effective_backend: Any,
+    effective_model: str | None,
+) -> _ReplayHandle | None:
+    if not isinstance(cfg, dict):
+        return None
+    c_is_judge = cfg.get("gate_type") == "JudgeGate"
+    if isinstance(effective_backend, (LogitBackend, GenerativeBackend)) and (
+        isinstance(effective_backend, GenerativeBackend)
+        if c_is_judge
+        else isinstance(effective_backend, LogitBackend)
+    ):
+        c_backend: Any = effective_backend
+        c_model: str | None = effective_model
+    else:
+        hint = effective_backend if isinstance(effective_backend, str) else None
+        c_backend, c_model = snapshot._resolve_replay_backend_and_model(
+            hint, effective_model, cfg, prefer_judge=c_is_judge
+        )
+    return snapshot._build_replay_gate(cfg, c_backend, c_model)
+
+
+def _build_ast_replay(
+    snapshot: VerdictSnapshot,
+    gate_kwargs: dict[str, Any],
+    effective_backend: Any,
+    effective_model: str | None,
+) -> _ReplayHandle:
+    del snapshot, effective_backend, effective_model
+    from logitgate.gates.ast_gate import ASTGate
+
+    ast_init = {k: v for k, v in gate_kwargs.items() if k in _AST_REPLAY_KEYS}
+    return _ReplayHandle(gate=ASTGate(**ast_init))
+
+
+def _build_tool_call_replay(
+    snapshot: VerdictSnapshot,
+    gate_kwargs: dict[str, Any],
+    effective_backend: Any,
+    effective_model: str | None,
+) -> _ReplayHandle:
+    from logitgate.gates.tool_call_gate import ToolCallGate
+
+    tool_init = {k: v for k, v in gate_kwargs.items() if k in _TOOL_CALL_REPLAY_KEYS}
+    if tool_init.get("check_intent"):
+        if "intent_rubric" not in tool_init and snapshot.rubric:
+            tool_init["intent_rubric"] = snapshot.rubric
+        owns_backend = not isinstance(effective_backend, LogitBackend)
+        gate = ToolCallGate(
+            backend=effective_backend,
+            model=effective_model,
+            **tool_init,
+        )
+        backend = getattr(gate, "backend", None)
+        return _ReplayHandle(
+            gate=gate,
+            owned_backends=(backend,) if owns_backend and backend is not None else (),
+        )
+    return _ReplayHandle(gate=ToolCallGate(**tool_init))
+
+
+def _build_judge_replay(
+    snapshot: VerdictSnapshot,
+    gate_kwargs: dict[str, Any],
+    effective_backend: Any,
+    effective_model: str | None,
+) -> _ReplayHandle:
+    from logitgate.gates.judge_gate import JudgeGate
+
+    judge_init = {k: v for k, v in gate_kwargs.items() if k in _JUDGE_REPLAY_KEYS}
+    owns_backend = not isinstance(effective_backend, GenerativeBackend)
+    gate = JudgeGate(
+        rubric=snapshot.rubric,
+        backend=effective_backend,
+        model=effective_model,
+        trigger="always",
+        **judge_init,
+    )
+    return _ReplayHandle(
+        gate=gate,
+        owned_backends=(gate.backend,) if owns_backend and gate.backend is not None else (),
+    )
+
+
+def _build_score_replay(
+    snapshot: VerdictSnapshot,
+    gate_kwargs: dict[str, Any],
+    effective_backend: Any,
+    effective_model: str | None,
+) -> _ReplayHandle:
+    from logitgate.gates.logit_gate import ScoreGate
+
+    owns_backend = not isinstance(effective_backend, LogitBackend)
+    score_init: dict[str, Any] = {k: v for k, v in gate_kwargs.items() if k in _SCORE_REPLAY_KEYS}
+    score_threshold = gate_kwargs.get("pass_threshold")
+    if score_threshold is None:
+        score_threshold = gate_kwargs.get("threshold")
+    if score_threshold is not None:
+        params = inspect.signature(ScoreGate.__init__).parameters
+        if "pass_threshold" in params:
+            score_init["pass_threshold"] = score_threshold
+        else:
+            score_init["threshold"] = score_threshold
+    reconstructed_profile = _reconstruct_profile(gate_kwargs)
+    if reconstructed_profile is not None:
+        score_init["profile"] = reconstructed_profile
+    gate = ScoreGate(
+        rubric=snapshot.rubric,
+        backend=effective_backend,
+        model=effective_model,
+        **score_init,
+    )
+    return _ReplayHandle(
+        gate=gate,
+        owned_backends=(gate.backend,) if owns_backend and gate.backend is not None else (),
+    )
+
+
+def _build_choice_replay(
+    snapshot: VerdictSnapshot,
+    gate_kwargs: dict[str, Any],
+    effective_backend: Any,
+    effective_model: str | None,
+) -> _ReplayHandle:
+    from logitgate.gates.logit_gate import ChoiceGate
+
+    options = gate_kwargs.get("options")
+    if not isinstance(options, dict) or len(options) < 2:
+        raise ValueError("ChoiceGate snapshot is missing valid 'options' metadata for replay")
+    owns_backend = not isinstance(effective_backend, LogitBackend)
+    choice_init: dict[str, Any] = {
+        k: v for k, v in gate_kwargs.items() if k in _CHOICE_REPLAY_KEYS
+    }
+    reconstructed_profile = _reconstruct_profile(gate_kwargs)
+    if reconstructed_profile is not None:
+        choice_init["profile"] = reconstructed_profile
+    gate = ChoiceGate(
+        question=gate_kwargs.get("question") or snapshot.rubric,
+        options=options,
+        backend=effective_backend,
+        model=effective_model,
+        **choice_init,
+    )
+    return _ReplayHandle(
+        gate=gate,
+        owned_backends=(gate.backend,) if owns_backend and gate.backend is not None else (),
+    )
+
+
+def _build_rank_replay(
+    snapshot: VerdictSnapshot,
+    gate_kwargs: dict[str, Any],
+    effective_backend: Any,
+    effective_model: str | None,
+) -> _ReplayHandle:
+    from logitgate.gates.rank_gate import RankGate
+
+    owns_backend = not isinstance(effective_backend, LogitBackend)
+    rank_init = {k: v for k, v in gate_kwargs.items() if k in _RANK_REPLAY_KEYS}
+    gate = RankGate(
+        rubric=snapshot.rubric,
+        backend=effective_backend,
+        model=effective_model,
+        **rank_init,
+    )
+    return _ReplayHandle(
+        gate=gate,
+        owned_backends=(gate.backend,) if owns_backend and gate.backend is not None else (),
+    )
+
+
+def _build_best_of_n_replay(
+    snapshot: VerdictSnapshot,
+    gate_kwargs: dict[str, Any],
+    effective_backend: Any,
+    effective_model: str | None,
+) -> _ReplayHandle:
+    from logitgate.gates.rank_gate import BestOfNGate
+
+    owns_backend = not isinstance(effective_backend, LogitBackend)
+    rank_init = {k: v for k, v in gate_kwargs.items() if k in _RANK_REPLAY_KEYS}
+    pre_handle: _ReplayHandle | None = None
+    post_handle: _ReplayHandle | None = None
+    try:
+        pre_handle = _rebuild_child_gate(
+            snapshot, gate_kwargs.get("pre_gate_config"), effective_backend, effective_model
+        )
+        post_handle = _rebuild_child_gate(
+            snapshot, gate_kwargs.get("post_gate_config"), effective_backend, effective_model
+        )
+        best_gate = BestOfNGate(
+            rubric=snapshot.rubric,
+            backend=effective_backend,
+            model=effective_model,
+            pre_gate=pre_handle.gate if pre_handle is not None else None,
+            post_gate=post_handle.gate if post_handle is not None else None,
+            **rank_init,
+        )
+    except BaseException:
+        if post_handle is not None:
+            post_handle.close()
+        if pre_handle is not None:
+            pre_handle.close()
+        raise
+
+    primary_backend = best_gate.backend if owns_backend else None
+    return _ReplayHandle(
+        gate=best_gate,
+        owned_backends=_collect_owned_backends(primary_backend, pre_handle, post_handle),
+    )
+
+
+def _build_cascade_replay(
+    snapshot: VerdictSnapshot,
+    gate_kwargs: dict[str, Any],
+    effective_backend: Any,
+    effective_model: str | None,
+) -> _ReplayHandle:
+    from logitgate.cascade import Cascade
+
+    layers_cfg = gate_kwargs["layers"]
+    child_handles: list[_ReplayHandle] = []
+    try:
+        for layer_cfg in layers_cfg:
+            child_handle = _rebuild_child_gate(
+                snapshot, layer_cfg, effective_backend, effective_model
+            )
+            if child_handle is not None:
+                child_handles.append(child_handle)
+        if not child_handles:
+            raise ValueError("Cascade snapshot 'layers' contains no valid gate configs")
+        cascade_gate = Cascade(
+            gates=[h.gate for h in child_handles],
+            rubric=snapshot.rubric,
+            save_on_fail=False,
+            context=gate_kwargs.get("context"),
+            query=gate_kwargs.get("query"),
+            on_unsupported_logprobs=gate_kwargs.get("on_unsupported_logprobs", "raise"),
+            sidecar_backend=gate_kwargs.get("sidecar_backend"),
+            sidecar_model=gate_kwargs.get("sidecar_model"),
+        )
+    except BaseException:
+        for handle in reversed(child_handles):
+            handle.close()
+        raise
+
+    return _ReplayHandle(
+        gate=cascade_gate,
+        owned_backends=_collect_owned_backends(None, *child_handles),
+    )
+
+
+def _build_multi_rubric_replay(
+    snapshot: VerdictSnapshot,
+    gate_kwargs: dict[str, Any],
+    effective_backend: Any,
+    effective_model: str | None,
+) -> _ReplayHandle:
+    rubrics = gate_kwargs.get("rubrics")
+    if not isinstance(rubrics, list) or not rubrics:
+        return _build_logit_replay(snapshot, gate_kwargs, effective_backend, effective_model)
+    from logitgate.gates.logit_gate import MultiRubricGate
+
+    owns_backend = not isinstance(effective_backend, LogitBackend)
+    init_kwargs: dict[str, Any] = {
+        k: v for k, v in gate_kwargs.items() if k in _LOGIT_REPLAY_KEYS
+    }
+    reconstructed_profile = _reconstruct_profile(gate_kwargs)
+    if reconstructed_profile is not None:
+        init_kwargs["profile"] = reconstructed_profile
+    reconstructed_bundle = _reconstruct_bundle(gate_kwargs)
+    if reconstructed_bundle is not None:
+        init_kwargs["distillation_bundle"] = reconstructed_bundle
+    gate = MultiRubricGate(
+        rubrics=rubrics,
+        backend=effective_backend,
+        model=effective_model,
+        aggregation=gate_kwargs.get("aggregation", "all"),
+        fail_fast=bool(gate_kwargs.get("fail_fast", False)),
+        **init_kwargs,
+    )
+    return _ReplayHandle(
+        gate=gate,
+        owned_backends=(gate.backend,) if owns_backend and gate.backend is not None else (),
+    )
+
+
+def _build_logit_replay(
+    snapshot: VerdictSnapshot,
+    gate_kwargs: dict[str, Any],
+    effective_backend: Any,
+    effective_model: str | None,
+) -> _ReplayHandle:
+    from logitgate.gates.logit_gate import LogitGate
+
+    owns_backend = not isinstance(effective_backend, LogitBackend)
+    init_kwargs: dict[str, Any] = {
+        k: v for k, v in gate_kwargs.items() if k in _LOGIT_REPLAY_KEYS
+    }
+    reconstructed_profile = _reconstruct_profile(gate_kwargs)
+    if reconstructed_profile is not None:
+        init_kwargs["profile"] = reconstructed_profile
+    reconstructed_bundle = _reconstruct_bundle(gate_kwargs)
+    if reconstructed_bundle is not None:
+        init_kwargs["distillation_bundle"] = reconstructed_bundle
+    gate = LogitGate(
+        rubric=snapshot.rubric,
+        backend=effective_backend,
+        model=effective_model,
+        **init_kwargs,
+    )
+    return _ReplayHandle(
+        gate=gate,
+        owned_backends=(gate.backend,) if owns_backend and gate.backend is not None else (),
+    )
+
+
+_ReplayBuilder = Callable[
+    [VerdictSnapshot, dict[str, Any], Any, str | None],
+    _ReplayHandle,
+]
+
+_REPLAY_GATE_BUILDERS: dict[str, _ReplayBuilder] = {
+    "ASTGate": _build_ast_replay,
+    "ToolCallGate": _build_tool_call_replay,
+    "JudgeGate": _build_judge_replay,
+    "ScoreGate": _build_score_replay,
+    "ChoiceGate": _build_choice_replay,
+    "RankGate": _build_rank_replay,
+    "BestOfNGate": _build_best_of_n_replay,
+    "Cascade": _build_cascade_replay,
+    "MultiRubricGate": _build_multi_rubric_replay,
+    "LogitGate": _build_logit_replay,
+}

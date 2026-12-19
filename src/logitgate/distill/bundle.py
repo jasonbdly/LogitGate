@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -116,6 +117,100 @@ def resolve_distillation_bundle(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedBundleInputs:
+    anchor_bank: DistilledAnchorBank | None
+    rows: str | Path | Sequence[Any] | None
+    recs: list[DistillationRecord] | None
+    eff_teacher: str | None
+    should_fit_meta: bool
+    meta_teacher_labels: Mapping[str, bool] | None
+
+
+def _prepare_bundle_inputs(
+    *,
+    dataset: str | Path | Sequence[Any] | None,
+    telemetry: str | Path | Sequence[DistillationRecord] | None,
+    backend: str | LogitBackend | None,
+    teacher_model: str | None,
+    teacher_reasons: Mapping[str, str] | None,
+    teacher_labels: Mapping[str, bool] | None,
+    include_anchors: bool,
+    fit_meta: bool,
+    max_bank_pairs: int,
+    default_retrieve_pairs: int,
+    min_rubric_overlap: float,
+    caller_name: str,
+) -> _PreparedBundleInputs:
+    """Shared input validation, telemetry normalization, and anchor compilation for sync & async compilers."""
+    if (dataset is None) == (telemetry is None):
+        raise ConfigurationError(
+            f"Provide exactly one of dataset=... or telemetry=... to {caller_name}."
+        )
+
+    anchor_bank: DistilledAnchorBank | None = None
+    if telemetry is not None:
+        from logitgate.telemetry.distill import load_distillation_records
+
+        recs = (
+            load_distillation_records(telemetry)
+            if isinstance(telemetry, (str, Path))
+            else list(telemetry)
+        )
+        if include_anchors:
+            anchor_bank = DistilledAnchorBank.from_distillation_records(
+                recs,
+                max_bank_pairs=max_bank_pairs,
+                default_retrieve_pairs=default_retrieve_pairs,
+                min_rubric_overlap=min_rubric_overlap,
+            )
+        should_fit_meta = bool(fit_meta and len(recs) >= 10)
+        rows: str | Path | Sequence[Any] | None = (
+            [
+                {
+                    "id": r.event_id,
+                    "rubric": r.rubric,
+                    "candidate": r.candidate,
+                    "expected": r.label,
+                }
+                for r in recs
+            ]
+            if should_fit_meta and backend is not None
+            else None
+        )
+        eff_teacher = teacher_model or (anchor_bank.teacher_model if anchor_bank else None)
+        return _PreparedBundleInputs(
+            anchor_bank=anchor_bank,
+            rows=rows,
+            recs=recs,
+            eff_teacher=eff_teacher,
+            should_fit_meta=should_fit_meta,
+            meta_teacher_labels=None,
+        )
+
+    if dataset is None:
+        raise ConfigurationError("dataset must not be None")
+    if include_anchors:
+        anchor_bank = DistilledAnchorBank.from_dataset(
+            dataset,
+            teacher_reasons=teacher_reasons,
+            teacher_labels=teacher_labels,
+            teacher_model=teacher_model,
+            max_bank_pairs=max_bank_pairs,
+            default_retrieve_pairs=default_retrieve_pairs,
+            min_rubric_overlap=min_rubric_overlap,
+        )
+    eff_teacher = teacher_model or (anchor_bank.teacher_model if anchor_bank else None)
+    return _PreparedBundleInputs(
+        anchor_bank=anchor_bank,
+        rows=dataset,
+        recs=None,
+        eff_teacher=eff_teacher,
+        should_fit_meta=bool(fit_meta and backend is not None),
+        meta_teacher_labels=teacher_labels,
+    )
+
+
 def compile_distillation_bundle(
     *,
     dataset: str | Path | Sequence[Any] | None = None,
@@ -143,122 +238,66 @@ def compile_distillation_bundle(
     - When ``backend`` and ``dataset`` are given, builds `DistilledAnchorBank` first and then
       fits `LogitMetaCalibrator` on the anchored student prompt distribution.
     """
-    if (dataset is None) == (telemetry is None):
-        raise ConfigurationError(
-            "Provide exactly one of dataset=... or telemetry=... to compile_distillation_bundle."
-        )
+    prep = _prepare_bundle_inputs(
+        dataset=dataset,
+        telemetry=telemetry,
+        backend=backend,
+        teacher_model=teacher_model,
+        teacher_reasons=teacher_reasons,
+        teacher_labels=teacher_labels,
+        include_anchors=include_anchors,
+        fit_meta=fit_meta,
+        max_bank_pairs=max_bank_pairs,
+        default_retrieve_pairs=default_retrieve_pairs,
+        min_rubric_overlap=min_rubric_overlap,
+        caller_name="compile_distillation_bundle",
+    )
 
-    anchor_bank: DistilledAnchorBank | None = None
     meta_cal: LogitMetaCalibrator | None = None
     unanchored_meta: LogitMetaCalibrator | None = None
     prof: CalibrationProfile | None = None
 
-    if telemetry is not None:
-        from logitgate.telemetry.distill import (
-            load_distillation_records,
-            recalibrate_from_telemetry,
-        )
-
-        recs = (
-            load_distillation_records(telemetry)
-            if isinstance(telemetry, (str, Path))
-            else list(telemetry)
-        )
-        if include_anchors:
-            anchor_bank = DistilledAnchorBank.from_distillation_records(
-                recs,
-                max_bank_pairs=max_bank_pairs,
-                default_retrieve_pairs=default_retrieve_pairs,
-                min_rubric_overlap=min_rubric_overlap,
-            )
-        if fit_meta and len(recs) >= 10:
-            if backend is not None:
-                rows = [
-                    {
-                        "id": r.event_id,
-                        "rubric": r.rubric,
-                        "candidate": r.candidate,
-                        "expected": r.label,
-                    }
-                    for r in recs
-                ]
-                meta_cal = fit_meta_calibrator(
-                    backend,
-                    rows,
-                    model=student_model,
-                    anchor_bank=anchor_bank,
-                    l2_penalty=l2_penalty,
-                    target_risk_alpha=target_risk_alpha,
-                )
-                if anchor_bank is not None and anchor_bank.min_rubric_overlap > 0.0:
-                    unanchored_meta = fit_meta_calibrator(
-                        backend,
-                        rows,
-                        model=student_model,
-                        anchor_bank=None,
-                        l2_penalty=l2_penalty,
-                        target_risk_alpha=target_risk_alpha,
-                    )
-            else:
-                meta_cal = LogitMetaCalibrator.from_distillation_records(
-                    recs,
-                    l2_penalty=l2_penalty,
-                    target_risk_alpha=target_risk_alpha,
-                    model=student_model,
-                )
-                prof = recalibrate_from_telemetry(
-                    recs,
-                    target_risk_alpha=target_risk_alpha,
-                    model=student_model,
-                )
-        eff_teacher = teacher_model or (anchor_bank.teacher_model if anchor_bank else None)
-        eff_student = student_model or (meta_cal.model if meta_cal else None)
-        return DistillationBundle(
-            teacher_model=eff_teacher,
-            student_model=eff_student,
-            anchor_bank=anchor_bank,
-            meta_calibrator=meta_cal,
-            unanchored_meta_calibrator=unanchored_meta,
-            profile=prof,
-        )
-
-    if dataset is None:
-        raise ConfigurationError("dataset must not be None")
-    if include_anchors:
-        anchor_bank = DistilledAnchorBank.from_dataset(
-            dataset,
-            teacher_reasons=teacher_reasons,
-            teacher_labels=teacher_labels,
-            teacher_model=teacher_model,
-            max_bank_pairs=max_bank_pairs,
-            default_retrieve_pairs=default_retrieve_pairs,
-            min_rubric_overlap=min_rubric_overlap,
-        )
-    if fit_meta and backend is not None:
-        meta_cal = fit_meta_calibrator(
-            backend,
-            dataset,
-            model=student_model,
-            anchor_bank=anchor_bank,
-            teacher_labels=teacher_labels,
-            l2_penalty=l2_penalty,
-            target_risk_alpha=target_risk_alpha,
-        )
-        if anchor_bank is not None and anchor_bank.min_rubric_overlap > 0.0:
-            unanchored_meta = fit_meta_calibrator(
+    if prep.should_fit_meta:
+        if backend is not None and prep.rows is not None:
+            meta_cal = fit_meta_calibrator(
                 backend,
-                dataset,
+                prep.rows,
                 model=student_model,
-                anchor_bank=None,
-                teacher_labels=teacher_labels,
+                anchor_bank=prep.anchor_bank,
+                teacher_labels=prep.meta_teacher_labels,
                 l2_penalty=l2_penalty,
                 target_risk_alpha=target_risk_alpha,
             )
+            if prep.anchor_bank is not None and prep.anchor_bank.min_rubric_overlap > 0.0:
+                unanchored_meta = fit_meta_calibrator(
+                    backend,
+                    prep.rows,
+                    model=student_model,
+                    anchor_bank=None,
+                    teacher_labels=prep.meta_teacher_labels,
+                    l2_penalty=l2_penalty,
+                    target_risk_alpha=target_risk_alpha,
+                )
+        elif prep.recs is not None:
+            from logitgate.telemetry.distill import recalibrate_from_telemetry
+
+            meta_cal = LogitMetaCalibrator.from_distillation_records(
+                prep.recs,
+                l2_penalty=l2_penalty,
+                target_risk_alpha=target_risk_alpha,
+                model=student_model,
+            )
+            prof = recalibrate_from_telemetry(
+                prep.recs,
+                target_risk_alpha=target_risk_alpha,
+                model=student_model,
+            )
+
     eff_student = student_model or (meta_cal.model if meta_cal else None)
     return DistillationBundle(
-        teacher_model=teacher_model,
+        teacher_model=prep.eff_teacher,
         student_model=eff_student,
-        anchor_bank=anchor_bank,
+        anchor_bank=prep.anchor_bank,
         meta_calibrator=meta_cal,
         unanchored_meta_calibrator=unanchored_meta,
         profile=prof,
@@ -284,95 +323,69 @@ async def acompile_distillation_bundle(
     max_concurrency: int = 8,
 ) -> DistillationBundle:
     """Async counterpart to `compile_distillation_bundle`."""
-    if backend is None or not fit_meta:
-        return compile_distillation_bundle(
-            dataset=dataset,
-            telemetry=telemetry,
-            backend=None,
-            student_model=student_model,
-            teacher_model=teacher_model,
-            teacher_reasons=teacher_reasons,
-            teacher_labels=teacher_labels,
-            include_anchors=include_anchors,
-            fit_meta=fit_meta,
-            max_bank_pairs=max_bank_pairs,
-            default_retrieve_pairs=default_retrieve_pairs,
-            min_rubric_overlap=min_rubric_overlap,
-            l2_penalty=l2_penalty,
-            target_risk_alpha=target_risk_alpha,
-        )
-    if (dataset is None) == (telemetry is None):
-        raise ConfigurationError(
-            "Provide exactly one of dataset=... or telemetry=... to acompile_distillation_bundle."
-        )
-
-    anchor_bank: DistilledAnchorBank | None = None
-    if telemetry is not None:
-        from logitgate.telemetry.distill import load_distillation_records
-
-        recs = (
-            load_distillation_records(telemetry)
-            if isinstance(telemetry, (str, Path))
-            else list(telemetry)
-        )
-        if include_anchors:
-            anchor_bank = DistilledAnchorBank.from_distillation_records(
-                recs,
-                max_bank_pairs=max_bank_pairs,
-                default_retrieve_pairs=default_retrieve_pairs,
-                min_rubric_overlap=min_rubric_overlap,
-            )
-        rows: str | Path | Sequence[Any] = [
-            {
-                "id": r.event_id,
-                "rubric": r.rubric,
-                "candidate": r.candidate,
-                "expected": r.label,
-            }
-            for r in recs
-        ]
-    else:
-        if dataset is None:
-            raise ConfigurationError("dataset must not be None")
-        if include_anchors:
-            anchor_bank = DistilledAnchorBank.from_dataset(
-                dataset,
-                teacher_reasons=teacher_reasons,
-                teacher_labels=teacher_labels,
-                teacher_model=teacher_model,
-                max_bank_pairs=max_bank_pairs,
-                default_retrieve_pairs=default_retrieve_pairs,
-                min_rubric_overlap=min_rubric_overlap,
-            )
-        rows = dataset
-
-    meta_cal = await afit_meta_calibrator(
-        backend,
-        rows,
-        model=student_model,
-        anchor_bank=anchor_bank,
-        teacher_labels=teacher_labels,
-        l2_penalty=l2_penalty,
-        target_risk_alpha=target_risk_alpha,
-        max_concurrency=max_concurrency,
-    )
-    unanchored_meta: LogitMetaCalibrator | None = None
-    if anchor_bank is not None and anchor_bank.min_rubric_overlap > 0.0:
-        unanchored_meta = await afit_meta_calibrator(
-            backend,
-            rows,
-            model=student_model,
-            anchor_bank=None,
-            teacher_labels=teacher_labels,
-            l2_penalty=l2_penalty,
-            target_risk_alpha=target_risk_alpha,
-            max_concurrency=max_concurrency,
-        )
-    eff_student = student_model or meta_cal.model
-    return DistillationBundle(
+    prep = _prepare_bundle_inputs(
+        dataset=dataset,
+        telemetry=telemetry,
+        backend=backend,
         teacher_model=teacher_model,
+        teacher_reasons=teacher_reasons,
+        teacher_labels=teacher_labels,
+        include_anchors=include_anchors,
+        fit_meta=fit_meta,
+        max_bank_pairs=max_bank_pairs,
+        default_retrieve_pairs=default_retrieve_pairs,
+        min_rubric_overlap=min_rubric_overlap,
+        caller_name="acompile_distillation_bundle",
+    )
+
+    meta_cal: LogitMetaCalibrator | None = None
+    unanchored_meta: LogitMetaCalibrator | None = None
+    prof: CalibrationProfile | None = None
+
+    if prep.should_fit_meta:
+        if backend is not None and prep.rows is not None:
+            meta_cal = await afit_meta_calibrator(
+                backend,
+                prep.rows,
+                model=student_model,
+                anchor_bank=prep.anchor_bank,
+                teacher_labels=prep.meta_teacher_labels,
+                l2_penalty=l2_penalty,
+                target_risk_alpha=target_risk_alpha,
+                max_concurrency=max_concurrency,
+            )
+            if prep.anchor_bank is not None and prep.anchor_bank.min_rubric_overlap > 0.0:
+                unanchored_meta = await afit_meta_calibrator(
+                    backend,
+                    prep.rows,
+                    model=student_model,
+                    anchor_bank=None,
+                    teacher_labels=prep.meta_teacher_labels,
+                    l2_penalty=l2_penalty,
+                    target_risk_alpha=target_risk_alpha,
+                    max_concurrency=max_concurrency,
+                )
+        elif prep.recs is not None:
+            from logitgate.telemetry.distill import recalibrate_from_telemetry
+
+            meta_cal = LogitMetaCalibrator.from_distillation_records(
+                prep.recs,
+                l2_penalty=l2_penalty,
+                target_risk_alpha=target_risk_alpha,
+                model=student_model,
+            )
+            prof = recalibrate_from_telemetry(
+                prep.recs,
+                target_risk_alpha=target_risk_alpha,
+                model=student_model,
+            )
+
+    eff_student = student_model or (meta_cal.model if meta_cal else None)
+    return DistillationBundle(
+        teacher_model=prep.eff_teacher,
         student_model=eff_student,
-        anchor_bank=anchor_bank,
+        anchor_bank=prep.anchor_bank,
         meta_calibrator=meta_cal,
         unanchored_meta_calibrator=unanchored_meta,
+        profile=prof,
     )

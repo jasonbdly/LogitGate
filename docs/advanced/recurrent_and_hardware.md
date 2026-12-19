@@ -48,7 +48,7 @@ flowchart TD
         RUN --> EMB["Embedding & Initial Prefill: h^(0)"]
         EMB --> LOOP["Recurrent Layer Block: h^(k) = Block(h^(k-1), x)"]
         LOOP --> PROJ["Output Head Projection: P_pos^(k)"]
-        PROJ --> HALT{"k >= min_loops AND<br/>H(P_pos^(k)) <= tau_H AND<br/>|P_pos^(k) - P_pos^(k-1)| <= epsilon?"}
+        PROJ --> HALT{"k >= min_loops AND<br/>H(P_pos^(k)) <= tau_H AND<br/>D_KL(P_pos^(k) || P_pos^(k-1)) < kl_stability_threshold?"}
         HALT -->|"No: k < max_loops"| LOOP
         HALT -->|"Yes: Early Halting"| LOG
         HALT -->|"Max Loops Reached"| LOG
@@ -122,7 +122,7 @@ A standard causal transformer evaluates its first token in a single forward pass
 
 ### 1. Latent Reasoning in Hidden-State Space
 
-Architectures like **NVIDIA-Nemotron-Labs Dory** (`nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16`) introduce **elastic recurrent depth**. Instead of traversing intermediate transformer layers once, Dory recirculates hidden state representations through a shared recurrent block for $K$ iterations (`num_loops`, typically 1 to 4) before projecting to output logits:
+Architectures like **NVIDIA-Nemotron-Labs Dory** (`nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16`, configured via `DoryConfig` in `logitgate.backends.dory_pytorch` with 16 input, 40 recurrent, and 16 output layers) introduce **elastic recurrent depth**. Instead of traversing intermediate transformer layers once, Dory recirculates hidden state representations through a shared recurrent block for $K$ iterations (`num_loops`, typically 1 to 4) before projecting to output logits:
 
 $$
 \mathbf{h}^{(k)} = \text{RecurrentLayerBlock}\left(\mathbf{h}^{(k-1)}, \mathbf{x}\right), \quad k \in \{1, \dots, K\}
@@ -139,26 +139,30 @@ $$
 
 LogitGate exposes two complementary interfaces for recurrent layer-looping depending on whether your model executes loops inside `model.forward(...)` or via step-by-step hidden-state probing:
 
-- **Fixed-$K$ Depth Scaling (`RecurrentPyTorchBackend` / `recurrent://...?num_loops=2`)**: Passes a fixed `num_loops=K` argument into `model(**inputs, num_loops=K)` (and `load_dory_model(...)`) inside `PCIeSpilloverGuard.guard_forward_pass()`, recirculating hidden states $K$ times before extracting first-token `top_logprobs`.
-- **Adaptive Per-Loop Early Halting (`execute_adaptive_recurrent_loops()`)**: Imported via `from logitgate.backends.dory_recurrent import execute_adaptive_recurrent_loops`, this helper steps a recurrent block up to `max_loops` iterations, projects only the final token position $\mathbf{h}^{(k)}_{[-1]}$ through `final_norm` and `lm_head` at each step, marginalizes the binary pass-pole probability $P_{\text{pos}}^{(k)}$ over `SurfaceTokenMap`, and halts early once $k \ge \text{min\_loops}$ and both binary Shannon entropy and consecutive probability delta converge:
+- **Fixed-$K$ Depth Scaling (`RecurrentPyTorchBackend` / `recurrent://...?num_loops=2`)**: Passes a fixed `num_loops=K` argument into `model(**inputs, num_loops=K)` (and `load_dory_model(...)`) inside `PCIeSpilloverGuard.guard_forward_pass()`, recirculating hidden states $K$ times before extracting first-token `top_logprobs`. Invalid `num_loops`, `min_loops`, `max_loops`, or `kl_threshold` values raise `ConfigurationError` at construction time.
+- **Adaptive Per-Loop Early Halting (`execute_adaptive_recurrent_loops()`)**: Imported via `from logitgate.backends.dory_recurrent import execute_adaptive_recurrent_loops`, this helper steps a recurrent block up to `max_loops` iterations, projects only the final token position $\mathbf{h}^{(k)}_{[-1]}$ through `final_norm` and `lm_head` at each step, marginalizes the binary pass-pole probability $P_{\text{pos}}^{(k)}$ over `SurfaceTokenMap`, and halts early once $\text{min\_loops} \le k < \text{max\_loops}$ and both binary Shannon entropy and consecutive binary KL divergence converge (clamping $p = \operatorname{clip}(P_{\text{pos}}^{(k)}, 10^{-12}, 1 - 10^{-12})$ and $q = \operatorname{clip}(P_{\text{pos}}^{(k-1)}, 10^{-12}, 1 - 10^{-12})$):
 
 $$
-H\!\left(P_{\text{pos}}^{(k)}\right) \le \text{entropy\_halt\_threshold} \quad \text{AND} \quad \left|P_{\text{pos}}^{(k)} - P_{\text{pos}}^{(k-1)}\right| \le \text{kl\_stability\_threshold}
+D_{\mathrm{KL}}\!\left(P_{\text{pos}}^{(k)} \,\|\, P_{\text{pos}}^{(k-1)}\right) = p \ln\!\left(\frac{p}{q}\right) + (1 - p) \ln\!\left(\frac{1 - p}{1 - q}\right)
 $$
 
-Returning a `RecurrentLoopTrace(loops_executed, entropy_trajectory, halted_early, final_logits)` preserves multi-loop depth on hard edge cases while cutting prefill work on obvious items.
+$$
+H\!\left(P_{\text{pos}}^{(k)}\right) \le \text{entropy\_halt\_threshold} \quad \text{AND} \quad D_{\mathrm{KL}}\!\left(P_{\text{pos}}^{(k)} \,\|\, P_{\text{pos}}^{(k-1)}\right) < \text{kl\_stability\_threshold}
+$$
+
+Returning a `RecurrentLoopTrace(loops_executed, entropy_trajectory, halted_early, final_logits)` preserves multi-loop depth on hard edge cases while cutting prefill work on obvious items (invalid `min_loops`, `max_loops`, or `kl_stability_threshold` values raise `ValueError`).
 
 ### 3. URI Parameter Reference (`RecurrentPyTorchBackend`)
 
-The `recurrent://` URI scheme resolves `RecurrentPyTorchBackend` with the following query parameters:
+The `recurrent://` URI scheme resolves `RecurrentPyTorchBackend` (raising `ConfigurationError` on invalid `num_loops`, `min_loops`, `max_loops`, or `kl_threshold`) with the following query parameters:
 
 | Parameter | Type | Default | Description |
 | :--- | :---: | :---: | :--- |
 | `num_loops` | `int` | `2` | Fixed number of recurrent loop iterations executed per forward pass (`>= 1`). |
-| `min_loops` | `int` | `None` | Optional metadata attribute recorded on `RecurrentPyTorchBackend`. |
-| `max_loops` | `int` | `None` | Optional metadata attribute recorded on `RecurrentPyTorchBackend`. |
-| `kl_threshold` | `float` | `None` | Optional metadata attribute recorded on `RecurrentPyTorchBackend`. |
-| `device` | `str` | `"cuda"` | Compute device (`"cuda"`, `"cuda:0"`, `"cpu"`, or `"auto"`). |
+| `min_loops` | `int` | `None` | Optional lower loop bound recorded on `RecurrentPyTorchBackend` (`>= 1`). |
+| `max_loops` | `int` | `None` | Optional upper loop bound recorded on `RecurrentPyTorchBackend` (`>= min_loops` or `>= 1`). |
+| `kl_threshold` | `float` | `None` | Optional finite non-negative KL stability threshold (`>= 0.0`) recorded on `RecurrentPyTorchBackend`. |
+| `device` | `str` | `"cuda"` | Compute device (`"cuda"`, `"cuda:0"`, `"cpu"`, or `"auto"`); CUDA index is parsed via `parse_cuda_device_index()`. |
 
 ---
 
@@ -179,7 +183,7 @@ A cascade designed to deliver 50 ms decisions suddenly degrades to 2,000 ms deci
 
 `PCIeSpilloverGuard` acts as an active physical memory sentry:
 
-1. **Hardware Memory Query**: Directly interrogates `torch.cuda.mem_get_info(device_index)` to read physical free and total bytes without PyTorch caching distortion.
+1. **Hardware Memory Query**: Resolves the target GPU via `parse_cuda_device_index(device)` (from `logitgate.hardware.memory_guard`) and directly interrogates `torch.cuda.mem_get_info(device_index)` to read physical free and total bytes without PyTorch caching distortion.
 2. **Spillover Condition**:
 
    $$

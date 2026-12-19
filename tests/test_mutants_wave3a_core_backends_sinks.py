@@ -903,20 +903,19 @@ def test_snapshot_rebuild_child_exact_gate_type_check() -> None:
             "gate_kwargs": {"pass_threshold": 0.5},
         },
     }
-    gate, _ = snapshot._build_replay_gate(gate_kwargs, effective_backend=pure_backend, effective_model="model")
-    assert gate.pre_gate.backend is pure_backend
+    from logitgate.gates.best_of_n import BestOfNGate
+    from logitgate.gates.logit_gate import LogitGate
+
+    handle = snapshot._build_replay_gate(gate_kwargs, effective_backend=pure_backend, effective_model="model")
+    assert isinstance(handle.gate, BestOfNGate)
+    assert isinstance(handle.gate.pre_gate, LogitGate)
+    assert handle.gate.pre_gate.backend is pure_backend
 
 
 def test_snapshot_rebuild_extra_backends_excludes_best_gate_backend() -> None:
-    """Kills line 557: LCR c_b is not None and c_b is not best_gate.backend and ... swapped to or.
+    """Tests BestOfNGate _ReplayHandle.owned_backends deduplication and exclusion of shared backends."""
+    from logitgate.snapshot import _ReplayHandle
 
-    Tests two critical properties of BestOfNGate extra_backends collection:
-    1. Duplicate child backends (pre_gate and post_gate sharing shared_b) are deduplicated
-       so shared_b appears exactly once (len == 1).
-       Under mutant 93 (and -> or), len == 2 (duplicated).
-       Under mutants 94, 95, 96, len == 0 (prematurely omitted).
-    2. Child sharing best_gate.backend is excluded from _replay_extra_backends.
-    """
     snapshot = VerdictSnapshot(
         rubric="test rubric",
         candidate="test candidate",
@@ -934,12 +933,12 @@ def test_snapshot_rebuild_extra_backends_excludes_best_gate_backend() -> None:
 
     orig_build = snapshot._build_replay_gate
 
-    def fake_build(cfg: Any, b: Any, m: Any) -> tuple[Any, bool]:
+    def fake_build(cfg: Any, b: Any, m: Any) -> _ReplayHandle:
         if isinstance(cfg, dict):
             if cfg.get("name") == "child1":
-                return g1, True
+                return _ReplayHandle(gate=g1, owned_backends=(shared_b,))
             if cfg.get("name") == "child2":
-                return g2, True
+                return _ReplayHandle(gate=g2, owned_backends=(shared_b,))
         return orig_build(cfg, b, m)
 
     object.__setattr__(snapshot, "_build_replay_gate", fake_build)
@@ -948,16 +947,16 @@ def test_snapshot_rebuild_extra_backends_excludes_best_gate_backend() -> None:
         "pre_gate_config": {"name": "child1"},
         "post_gate_config": {"name": "child2"},
     }
-    best_gate, _ = orig_build(gate_kwargs, effective_backend=StubBackend(), effective_model=None)
-    assert best_gate._replay_extra_backends == [shared_b]
+    handle = orig_build(gate_kwargs, effective_backend=StubBackend(), effective_model=None)
+    assert handle.owned_backends == (shared_b,)
 
-    # Child sharing best_gate.backend is excluded
+    # Child sharing best_gate.backend is excluded when not owned
     best_backend = StubBackend()
     g_same = _DummyChildGate(best_backend)
 
-    def fake_build_same(cfg: Any, b: Any, m: Any) -> tuple[Any, bool]:
+    def fake_build_same(cfg: Any, b: Any, m: Any) -> _ReplayHandle:
         if isinstance(cfg, dict) and cfg.get("name") == "same_child":
-            return g_same, True
+            return _ReplayHandle(gate=g_same, owned_backends=())
         return orig_build(cfg, b, m)
 
     object.__setattr__(snapshot, "_build_replay_gate", fake_build_same)
@@ -965,6 +964,6 @@ def test_snapshot_rebuild_extra_backends_excludes_best_gate_backend() -> None:
         "gate_type": "BestOfNGate",
         "pre_gate_config": {"name": "same_child"},
     }
-    best_gate_same, _ = orig_build(gate_kwargs_same, effective_backend=best_backend, effective_model=None)
-    assert best_backend not in best_gate_same._replay_extra_backends
-    assert len(best_gate_same._replay_extra_backends) == 0
+    handle_same = orig_build(gate_kwargs_same, effective_backend=best_backend, effective_model=None)
+    assert best_backend not in handle_same.owned_backends
+    assert len(handle_same.owned_backends) == 0

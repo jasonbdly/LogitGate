@@ -1,44 +1,29 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from logitgate.backends.base import LogitBackend
-from logitgate.calibration.lifecycle import (
-    _validate_optional_bool,
-)
+from logitgate.calibration.lifecycle import _validate_optional_bool
 from logitgate.exceptions import ConfigurationError
 from logitgate.gates.base import BaseGate
+from logitgate.gates.logit_gate import UnsupportedLogprobsPolicy
 from logitgate.gates.rank_gate import (
     BestOfNResult,
     PermutationMode,
     RankGate,
     RankMode,
+    RankResult,
     _normalize_candidates,
     _tag_traces_with_key,
 )
 from logitgate.models import DecisionStatus, LayerTrace, Verdict
-from logitgate.snapshot import persist_failure_snapshot
 
 if TYPE_CHECKING:
     from logitgate.calibration.profile import CalibrationProfile
-
-
-def _get_rg_mod() -> Any:
-    return sys.modules.get("logitgate.gates.rank_gate")
-
-
-def _resolve_logit_backend(*args: Any, **kwargs: Any) -> Any:
-    mod = _get_rg_mod()
-    fn = getattr(mod, "resolve_logit_backend", None) if mod else None
-    if fn is not None:
-        return fn(*args, **kwargs)
-    from logitgate.backends.base import resolve_logit_backend as canonical
-    return canonical(*args, **kwargs)
 
 
 class BestOfNGate(BaseGate):
@@ -59,7 +44,11 @@ class BestOfNGate(BaseGate):
         pre_gate: BaseGate | None = None,
         post_gate: BaseGate | None = None,
         mode: RankMode = "auto",
-        context: str | None = None,
+        context: str | Sequence[str] | None = None,
+        query: str | None = None,
+        on_unsupported_logprobs: UnsupportedLogprobsPolicy = "raise",
+        sidecar_backend: LogitBackend | str | None = None,
+        sidecar_model: str | None = None,
         symmetric_debiasing: bool | None = True,
         permutation_mode: PermutationMode = "derangement",
         query_first: bool = True,
@@ -83,6 +72,8 @@ class BestOfNGate(BaseGate):
             raise ConfigurationError(f"post_gate must be a BaseGate or None, got {type(post_gate).__name__}")
         resolved_sink = resolve_telemetry_sink(telemetry_sink)
         owns_sink = isinstance(telemetry_sink, str) or hasattr(telemetry_sink, "__fspath__")
+        owns_cache = isinstance(cache, (str, Path))
+        resolved_cache: Any = None
         try:
             effective_save_on_fail = _validate_optional_bool("save_on_fail", save_on_fail)
             resolved_cache = resolve_verdict_cache(cache)
@@ -92,6 +83,10 @@ class BestOfNGate(BaseGate):
                 model=model,
                 mode=mode,
                 context=context,
+                query=query,
+                on_unsupported_logprobs=on_unsupported_logprobs,
+                sidecar_backend=sidecar_backend,
+                sidecar_model=sidecar_model,
                 symmetric_debiasing=symmetric_debiasing,
                 permutation_mode=permutation_mode,
                 query_first=query_first,
@@ -107,8 +102,10 @@ class BestOfNGate(BaseGate):
                 name=name,
             )
         except BaseException:
-            if owns_sink and resolved_sink not in (None, False):
-                resolved_sink.close()  # type: ignore[union-attr]
+            if owns_cache and resolved_cache not in (None, False):
+                resolved_cache.close()
+            if owns_sink and resolved_sink is not None and resolved_sink is not False:
+                resolved_sink.close()
             raise
         self.pre_gate = pre_gate
         self.post_gate = post_gate
@@ -116,25 +113,162 @@ class BestOfNGate(BaseGate):
         self.model = self.rank_gate.model
         self.rubric = self.rank_gate.rubric
         self.profile = self.rank_gate.profile
+        self.context = self.rank_gate.context
+        self.query = self.rank_gate.query
+        self.on_unsupported_logprobs = self.rank_gate.on_unsupported_logprobs
+        self.sidecar_backend = self.rank_gate.sidecar_backend
+        self.sidecar_model = self.rank_gate.sidecar_model
         self.save_on_fail = effective_save_on_fail
         self.telemetry_sink = resolved_sink
         self.cache = resolved_cache
         self.name = name
         self._owns_backend = False
-        self._owns_cache = isinstance(cache, (str, Path))
+        self._owns_sidecar_backend = False
+        self._owns_rank_gate = True
+        self._owns_pre_gate = False
+        self._owns_post_gate = False
+        self._owns_cache = owns_cache
         self._owns_sink = owns_sink
 
-    def _ensure_calibrated(self) -> None:
-        self.rank_gate._ensure_calibrated()
-        for child in (self.pre_gate, self.post_gate):
-            if child is not None and callable(getattr(child, "_ensure_calibrated", None)):
-                child._ensure_calibrated()  # type: ignore[attr-defined]
+    def evaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
+        """Evaluates candidates synchronously through pre-filter, ranking, and post-check."""
+        from logitgate.cache import lookup_cached_verdict
 
-    async def _aensure_calibrated(self) -> None:
-        await self.rank_gate._aensure_calibrated()
-        for child in (self.pre_gate, self.post_gate):
-            if child is not None and callable(getattr(child, "_aensure_calibrated", None)):
-                await child._aensure_calibrated()  # type: ignore[attr-defined]
+        entries = _normalize_candidates(candidate)
+        self._ensure_calibrated()
+        hit = lookup_cached_verdict(
+            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
+        )
+        if hit is not None:
+            return self._finalize_best_verdict(candidate, hit, is_cache_hit=True, call_kwargs=kwargs)
+        has_top_cache = self._has_active_top_cache(kwargs)
+        t0 = time.perf_counter()
+        pre_verdicts = (
+            [
+                self.pre_gate.evaluate(
+                    cand,
+                    save_on_fail=False,
+                    _suppress_telemetry=True,
+                    _bypass_cache=has_top_cache,
+                )
+                for _, cand in entries
+            ]
+            if self.pre_gate is not None
+            else None
+        )
+        survivors, short_circuit, pre_traces, pre_tokens, rejected_keys = self._assemble_pre_stage(
+            entries, pre_verdicts, t0
+        )
+        if short_circuit is not None:
+            if not short_circuit.passed:
+                return self._finalize_best_verdict(candidate, short_circuit, entries=entries, call_kwargs=kwargs)
+            base_v = short_circuit
+        else:
+            rank_input: Any = {k: cand for k, cand in survivors}
+            rank_v = self.rank_gate.evaluate(rank_input, **self._build_rank_kwargs(kwargs))
+            base_v = self._merge_rank_verdict(
+                entries, survivors, rejected_keys, rank_v, pre_traces, pre_tokens, t0
+            )
+            if not base_v.passed:
+                return self._finalize_best_verdict(candidate, base_v, entries=entries, call_kwargs=kwargs)
+
+        if base_v.choice is None:
+            raise RuntimeError("Evaluation passed but no choice was selected in BestOfNGate.")
+        winner_idx = next(idx for idx, (k, _) in enumerate(entries) if k == base_v.choice)
+        winner_cand = entries[winner_idx][1]
+
+        if self.post_gate is not None:
+            post_v = self.post_gate.evaluate(
+                winner_cand,
+                save_on_fail=False,
+                _suppress_telemetry=True,
+                _bypass_cache=has_top_cache,
+            )
+            final_v = self._merge_post_verdict(entries, base_v.choice, winner_idx, base_v, post_v, kwargs, t0)
+            return self._finalize_best_verdict(candidate, final_v, entries=entries, call_kwargs=kwargs)
+
+        norm_out = kwargs.get("_normalized_out")
+        if isinstance(norm_out, list):
+            norm_out.append(winner_cand)
+        return self._finalize_best_verdict(candidate, base_v, entries=entries, call_kwargs=kwargs)
+
+    async def aevaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
+        """Evaluates candidates asynchronously through pre-filter, ranking, and post-check."""
+        from logitgate.cache import lookup_cached_verdict
+
+        entries = _normalize_candidates(candidate)
+        await self._aensure_calibrated()
+        hit = lookup_cached_verdict(
+            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
+        )
+        if hit is not None:
+            return self._finalize_best_verdict(candidate, hit, is_cache_hit=True, call_kwargs=kwargs)
+        has_top_cache = self._has_active_top_cache(kwargs)
+        t0 = time.perf_counter()
+        pre_verdicts = (
+            list(
+                await asyncio.gather(
+                    *[
+                        self.pre_gate.aevaluate(
+                            cand,
+                            save_on_fail=False,
+                            _suppress_telemetry=True,
+                            _bypass_cache=has_top_cache,
+                        )
+                        for _, cand in entries
+                    ]
+                )
+            )
+            if self.pre_gate is not None
+            else None
+        )
+        survivors, short_circuit, pre_traces, pre_tokens, rejected_keys = self._assemble_pre_stage(
+            entries, pre_verdicts, t0
+        )
+        if short_circuit is not None:
+            if not short_circuit.passed:
+                return self._finalize_best_verdict(candidate, short_circuit, entries=entries, call_kwargs=kwargs)
+            base_v = short_circuit
+        else:
+            rank_input: Any = {k: cand for k, cand in survivors}
+            rank_v = await self.rank_gate.aevaluate(rank_input, **self._build_rank_kwargs(kwargs))
+            base_v = self._merge_rank_verdict(
+                entries, survivors, rejected_keys, rank_v, pre_traces, pre_tokens, t0
+            )
+            if not base_v.passed:
+                return self._finalize_best_verdict(candidate, base_v, entries=entries, call_kwargs=kwargs)
+
+        if base_v.choice is None:
+            raise RuntimeError("Evaluation passed but no choice was selected in BestOfNGate.")
+        winner_idx = next(idx for idx, (k, _) in enumerate(entries) if k == base_v.choice)
+        winner_cand = entries[winner_idx][1]
+
+        if self.post_gate is not None:
+            post_v = await self.post_gate.aevaluate(
+                winner_cand,
+                save_on_fail=False,
+                _suppress_telemetry=True,
+                _bypass_cache=has_top_cache,
+            )
+            final_v = self._merge_post_verdict(entries, base_v.choice, winner_idx, base_v, post_v, kwargs, t0)
+            return self._finalize_best_verdict(candidate, final_v, entries=entries, call_kwargs=kwargs)
+
+        norm_out = kwargs.get("_normalized_out")
+        if isinstance(norm_out, list):
+            norm_out.append(winner_cand)
+        return self._finalize_best_verdict(candidate, base_v, entries=entries, call_kwargs=kwargs)
+
+    def select(self, candidates: Any, **kwargs: Any) -> BestOfNResult:
+        """Evaluates candidates through pre-filter, ranking, and post-check, returning BestOfNResult."""
+        entries = _normalize_candidates(candidates)
+        verdict = self.evaluate(candidates, **kwargs)
+        return RankGate._to_result(entries, verdict)
+
+    async def aselect(self, candidates: Any, **kwargs: Any) -> BestOfNResult:
+        """Async variant of select."""
+        entries = _normalize_candidates(candidates)
+        verdict = await self.aevaluate(candidates, **kwargs)
+        return RankGate._to_result(entries, verdict)
 
     def replay_config(self) -> dict[str, Any]:
         cfg = self.rank_gate.replay_config()
@@ -150,58 +284,48 @@ class BestOfNGate(BaseGate):
                 cfg["post_gate_config"] = post_cfg
         return cfg
 
-    def _handle_failure_snapshot(
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _ensure_calibrated(self) -> None:
+        self.rank_gate._ensure_calibrated()
+        for child in (self.pre_gate, self.post_gate):
+            if child is not None and callable(getattr(child, "_ensure_calibrated", None)):
+                child._ensure_calibrated()  # type: ignore[attr-defined]
+
+    async def _aensure_calibrated(self) -> None:
+        await self.rank_gate._aensure_calibrated()
+        for child in (self.pre_gate, self.post_gate):
+            if child is not None and callable(getattr(child, "_aensure_calibrated", None)):
+                await child._aensure_calibrated()  # type: ignore[attr-defined]
+
+    def _finalize_best_verdict(
         self,
         candidate: Any,
         verdict: Verdict,
         *,
-        _entries: Sequence[tuple[str, Any]] | None = None,
-        _is_cache_hit: bool = False,
-        **kwargs: Any,
+        entries: Sequence[tuple[str, Any]] | None = None,
+        is_cache_hit: bool = False,
+        call_kwargs: Mapping[str, Any] | None = None,
     ) -> Verdict:
-        from logitgate.cache import store_cached_verdict
-        from logitgate.telemetry.sinks import emit_verdict_telemetry
-
-        call_kw = kwargs
-        if _is_cache_hit:
-            raw_tags = kwargs.get("telemetry_tags")
-            merged_tags = dict(raw_tags) if isinstance(raw_tags, dict) else {}
-            merged_tags["cache_hit"] = True
-            call_kw = {**kwargs, "telemetry_tags": merged_tags}
-        else:
-            has_win = bool(verdict.passed and verdict.choice is not None and _entries is not None)
-            win_cand = dict(_entries)[verdict.choice] if (has_win and _entries is not None and verdict.choice is not None) else None
-            store_cached_verdict(
-                self,
-                candidate,
-                verdict,
-                gate_cache=self.cache,
-                call_kwargs=kwargs,
-                has_normalized=has_win,
-                normalized_artifact=win_cand,
-            )
-
-        emit_verdict_telemetry(
-            verdict,
-            candidate=candidate,
-            gate_name=self.name,
-            gate_type="BestOfNGate",
-            rubric=self.rubric,
-            model=self.model,
-            backend=self.backend,
-            gate_sink=self.telemetry_sink,
-            call_kwargs=call_kw,
+        has_win = bool(verdict.passed and verdict.choice is not None and entries is not None)
+        win_cand = (
+            dict(entries)[verdict.choice]
+            if (has_win and entries is not None and verdict.choice is not None)
+            else None
         )
-        if verdict.passed:
-            return verdict
-        return persist_failure_snapshot(
+        return self._finalize_verdict(
             verdict,
-            candidate=candidate,
-            rubric=self.rubric,
-            gate_config=self.replay_config(),
-            save_on_fail=kwargs.get("save_on_fail", self.save_on_fail),
-            test_name=kwargs.get("test_name"),
-            snapshot_dir=kwargs.get("snapshot_dir"),
+            candidate,
+            call_kwargs=call_kwargs,
+            rubric_text=self.rubric,
+            cache_hit=is_cache_hit,
+            has_normalized=has_win,
+            normalized_artifact=win_cand,
+            save_snapshot=not verdict.passed,
+            model_override=self.model,
+            backend_override=self.backend,
         )
 
     def _assemble_pre_stage(
@@ -220,7 +344,7 @@ class BestOfNGate(BaseGate):
         survivors: list[tuple[str, Any]] = []
         rejected_keys: list[str] = []
         sole_orig_idx = 0
-        for orig_idx, ((k, cand), pv) in enumerate(zip(entries, pre_verdicts, strict=False)):
+        for orig_idx, ((k, cand), pv) in enumerate(zip(entries, pre_verdicts, strict=True)):
             pre_traces.extend(_tag_traces_with_key(pv.traces, k))
             pre_tokens += pv.total_tokens_generated
             if pv.passed:
@@ -399,6 +523,8 @@ class BestOfNGate(BaseGate):
         }
         if "context" in call_kwargs:
             rk["context"] = call_kwargs["context"]
+        if "query" in call_kwargs:
+            rk["query"] = call_kwargs["query"]
         return rk
 
     def _has_active_top_cache(self, call_kwargs: Mapping[str, Any]) -> bool:
@@ -417,147 +543,5 @@ class BestOfNGate(BaseGate):
 
         return get_default_verdict_cache() is not None
 
-    def evaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
-        from logitgate.cache import lookup_cached_verdict
 
-        entries = _normalize_candidates(candidate)
-        self._ensure_calibrated()
-        hit = lookup_cached_verdict(
-            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
-        )
-        if hit is not None:
-            return self._handle_failure_snapshot(
-                candidate, hit, _is_cache_hit=True, **kwargs
-            )
-        has_top_cache = self._has_active_top_cache(kwargs)
-        t0 = time.perf_counter()
-        pre_verdicts = (
-            [
-                self.pre_gate.evaluate(
-                    cand,
-                    save_on_fail=False,
-                    _suppress_telemetry=True,
-                    _bypass_cache=has_top_cache,
-                )
-                for _, cand in entries
-            ]
-            if self.pre_gate is not None
-            else None
-        )
-        survivors, short_circuit, pre_traces, pre_tokens, rejected_keys = self._assemble_pre_stage(
-            entries, pre_verdicts, t0
-        )
-        if short_circuit is not None:
-            if not short_circuit.passed:
-                return self._handle_failure_snapshot(candidate, short_circuit, _entries=entries, **kwargs)
-            base_v = short_circuit
-        else:
-            rank_input: Any = {k: cand for k, cand in survivors}
-            rank_v = self.rank_gate.evaluate(rank_input, **self._build_rank_kwargs(kwargs))
-            base_v = self._merge_rank_verdict(
-                entries, survivors, rejected_keys, rank_v, pre_traces, pre_tokens, t0
-            )
-            if not base_v.passed:
-                return self._handle_failure_snapshot(candidate, base_v, _entries=entries, **kwargs)
-
-        if base_v.choice is None:
-            raise RuntimeError("Evaluation passed but no choice was selected in BestOfNGate.")
-        winner_idx = next(idx for idx, (k, _) in enumerate(entries) if k == base_v.choice)
-        winner_cand = entries[winner_idx][1]
-
-        if self.post_gate is not None:
-            post_v = self.post_gate.evaluate(
-                winner_cand,
-                save_on_fail=False,
-                _suppress_telemetry=True,
-                _bypass_cache=has_top_cache,
-            )
-            final_v = self._merge_post_verdict(entries, base_v.choice, winner_idx, base_v, post_v, kwargs, t0)
-            return self._handle_failure_snapshot(candidate, final_v, _entries=entries, **kwargs)
-
-        norm_out = kwargs.get("_normalized_out")
-        if isinstance(norm_out, list):
-            norm_out.append(winner_cand)
-        return self._handle_failure_snapshot(candidate, base_v, _entries=entries, **kwargs)
-
-    async def aevaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
-        from logitgate.cache import lookup_cached_verdict
-
-        entries = _normalize_candidates(candidate)
-        await self._aensure_calibrated()
-        hit = lookup_cached_verdict(
-            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
-        )
-        if hit is not None:
-            return self._handle_failure_snapshot(
-                candidate, hit, _is_cache_hit=True, **kwargs
-            )
-        has_top_cache = self._has_active_top_cache(kwargs)
-        t0 = time.perf_counter()
-        pre_verdicts = (
-            list(
-                await asyncio.gather(
-                    *[
-                        self.pre_gate.aevaluate(
-                            cand,
-                            save_on_fail=False,
-                            _suppress_telemetry=True,
-                            _bypass_cache=has_top_cache,
-                        )
-                        for _, cand in entries
-                    ]
-                )
-            )
-            if self.pre_gate is not None
-            else None
-        )
-        survivors, short_circuit, pre_traces, pre_tokens, rejected_keys = self._assemble_pre_stage(
-            entries, pre_verdicts, t0
-        )
-        if short_circuit is not None:
-            if not short_circuit.passed:
-                return self._handle_failure_snapshot(candidate, short_circuit, _entries=entries, **kwargs)
-            base_v = short_circuit
-        else:
-            rank_input: Any = {k: cand for k, cand in survivors}
-            rank_v = await self.rank_gate.aevaluate(rank_input, **self._build_rank_kwargs(kwargs))
-            base_v = self._merge_rank_verdict(
-                entries, survivors, rejected_keys, rank_v, pre_traces, pre_tokens, t0
-            )
-            if not base_v.passed:
-                return self._handle_failure_snapshot(candidate, base_v, _entries=entries, **kwargs)
-
-        if base_v.choice is None:
-            raise RuntimeError("Evaluation passed but no choice was selected in BestOfNGate.")
-        winner_idx = next(idx for idx, (k, _) in enumerate(entries) if k == base_v.choice)
-        winner_cand = entries[winner_idx][1]
-
-        if self.post_gate is not None:
-            post_v = await self.post_gate.aevaluate(
-                winner_cand,
-                save_on_fail=False,
-                _suppress_telemetry=True,
-                _bypass_cache=has_top_cache,
-            )
-            final_v = self._merge_post_verdict(entries, base_v.choice, winner_idx, base_v, post_v, kwargs, t0)
-            return self._handle_failure_snapshot(candidate, final_v, _entries=entries, **kwargs)
-
-        norm_out = kwargs.get("_normalized_out")
-        if isinstance(norm_out, list):
-            norm_out.append(winner_cand)
-        return self._handle_failure_snapshot(candidate, base_v, _entries=entries, **kwargs)
-
-    def select(self, candidates: Any, **kwargs: Any) -> BestOfNResult:
-        """Evaluates candidates through pre-filter, ranking, and post-check, returning BestOfNResult."""
-        entries = _normalize_candidates(candidates)
-        verdict = self.evaluate(candidates, **kwargs)
-        return RankGate._to_result(entries, verdict)
-
-    async def aselect(self, candidates: Any, **kwargs: Any) -> BestOfNResult:
-        """Async variant of select."""
-        entries = _normalize_candidates(candidates)
-        verdict = await self.aevaluate(candidates, **kwargs)
-        return RankGate._to_result(entries, verdict)
-
-
-__all__ = ["BestOfNGate"]
+__all__ = ["BestOfNGate", "BestOfNResult", "RankResult"]

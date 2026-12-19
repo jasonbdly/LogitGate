@@ -37,7 +37,6 @@ from logitgate import (
     configure,
     export_distillation_dataset,
     extract_distillation_record,
-    get_default_telemetry_sink,
     load_calibration_dataset,
     load_distillation_records,
     load_telemetry_records,
@@ -48,6 +47,7 @@ from logitgate import (
 )
 from logitgate.backends.base import EXCLUDED_INTERNAL_KWARGS
 from logitgate.cli import main as cli_main
+from logitgate.config import get_default_telemetry_sink
 
 
 @pytest.fixture(autouse=True)

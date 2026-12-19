@@ -25,12 +25,11 @@ from logitgate import (
     StubBackend,
     VerdictSnapshot,
     calibrate_choice_thresholds,
-    compile_listwise_rank_prompt,
-    compile_pairwise_prompt,
     reset_config,
 )
 from logitgate.cli import EXIT_FAILED, EXIT_OK
 from logitgate.cli import main as cli_main
+from logitgate.debiasing.inversion import compile_listwise_rank_prompt, compile_pairwise_prompt
 from logitgate.models import LayerTrace, Verdict
 
 

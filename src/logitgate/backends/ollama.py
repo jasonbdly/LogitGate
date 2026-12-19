@@ -9,6 +9,7 @@ from logitgate.backends.base import (
     GenerativeBackend,
     LogitBackend,
     _HTTPClientMixin,
+    build_single_token_system_prompt,
     strip_reasoning_blocks,
     translate_transport_errors,
 )
@@ -64,6 +65,10 @@ class OllamaBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
     def __repr__(self) -> str:
         return f"OllamaBackend(model='{self.model}', base_url='{self.base_url}')"
 
+    def backend_spec(self) -> str:
+        host = self.base_url.replace("http://", "").replace("https://", "").rstrip("/") or "localhost:11434"
+        return f"ollama://{host}/{self.model}" if self.model else f"ollama://{host}"
+
     def build_query_payload(
         self,
         prompt: str,
@@ -72,18 +77,9 @@ class OllamaBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Constructs the chat completion payload ensuring think: False and allowed_tokens guidance."""
-        if allowed_tokens:
-            clean_tokens = [t.strip() for t in allowed_tokens if isinstance(t, str) and t.strip()]
-            tokens_hint = f" ({', '.join(clean_tokens)})" if clean_tokens else ""
-            effective_top_k = max(top_k, 2 * len(clean_tokens))
-        else:
-            tokens_hint = ""
-            effective_top_k = top_k
+        system_prompt, effective_top_k, _ = build_single_token_system_prompt(allowed_tokens, top_k)
         messages = [
-            {
-                "role": "system",
-                "content": f"Respond with a single character only{tokens_hint}. Do not think or explain.",
-            },
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ]
         opts: dict[str, Any] = {
@@ -104,7 +100,7 @@ class OllamaBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
         }
         if "think" in kwargs:
             payload["think"] = kwargs["think"]
-        elif getattr(self, "_supports_think_param", True):
+        elif self._supports_think_param:
             payload["think"] = False
         if self.keep_alive is not None:
             payload["keep_alive"] = self.keep_alive

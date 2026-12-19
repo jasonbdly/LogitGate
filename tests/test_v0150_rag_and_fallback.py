@@ -761,7 +761,7 @@ async def test_score_gate_sidecar_dynamic_and_static_unsupported() -> None:
         backend=UnsupportedStubBackend(dynamic_raise=False),
         on_unsupported_logprobs="sidecar",
         sidecar_backend=sidecar,
-        threshold=4.0,
+        pass_threshold=4.0,
         context="Doc context",
         query="Doc query",
     )
@@ -783,7 +783,7 @@ async def test_score_gate_sidecar_dynamic_and_static_unsupported() -> None:
         backend=UnsupportedStubBackend(dynamic_raise=True),
         on_unsupported_logprobs="sidecar",
         sidecar_backend=sidecar,
-        threshold=4.0,
+        pass_threshold=4.0,
     )
     v_dyn_sync = sg_dyn.evaluate("candidate text")
     assert v_dyn_sync.passed is True
@@ -816,13 +816,13 @@ async def test_logit_gate_evaluate_batch_and_aevaluate_batch_fallback_and_sideca
     # Batch with on_unsupported_logprobs='escalate'
     gate_esc = LogitGate(rubric="Test", backend=unsupported, on_unsupported_logprobs="escalate")
     rubrics = ["Rubric 1", "Rubric 2"]
-    v_esc_batch = gate_esc.evaluate_batch("candidate", rubrics=rubrics)
+    v_esc_batch = gate_esc.evaluate_rubrics("candidate", rubrics=rubrics)
     assert len(v_esc_batch) == 2
     for v in v_esc_batch:
         assert v.status == DecisionStatus.AMBIGUOUS
         assert v.traces[0].metadata["abstained_reason"] == "unsupported_logprobs"
 
-    v_esc_abatch = await gate_esc.aevaluate_batch("candidate", rubrics=rubrics)
+    v_esc_abatch = await gate_esc.aevaluate_rubrics("candidate", rubrics=rubrics)
     assert len(v_esc_abatch) == 2
     for v in v_esc_abatch:
         assert v.status == DecisionStatus.AMBIGUOUS
@@ -831,13 +831,13 @@ async def test_logit_gate_evaluate_batch_and_aevaluate_batch_fallback_and_sideca
     gate_sidecar = LogitGate(
         rubric="Test", backend=unsupported, on_unsupported_logprobs="sidecar", sidecar_backend=sidecar, pass_threshold=0.80
     )
-    v_sidecar_batch = gate_sidecar.evaluate_batch("candidate", rubrics=rubrics, context="Batch ctx", query="Batch q")
+    v_sidecar_batch = gate_sidecar.evaluate_rubrics("candidate", rubrics=rubrics, context="Batch ctx", query="Batch q")
     assert len(v_sidecar_batch) == 2
     for v in v_sidecar_batch:
         assert v.passed is True
         assert v.traces[0].metadata.get("sidecar_used") is True
 
-    v_sidecar_abatch = await gate_sidecar.aevaluate_batch("candidate", rubrics=rubrics)
+    v_sidecar_abatch = await gate_sidecar.aevaluate_rubrics("candidate", rubrics=rubrics)
     assert len(v_sidecar_abatch) == 2
     for v in v_sidecar_abatch:
         assert v.passed is True
@@ -1021,7 +1021,7 @@ async def test_choice_gate_and_score_gate_async_sidecar_branches() -> None:
         on_unsupported_logprobs="sidecar",
         sidecar_backend=sidecar_score,
         symmetric_debiasing=False,
-        threshold=4.0,
+        pass_threshold=4.0,
     )
     v_s1 = await sg_single.aevaluate("cand")
     assert v_s1.passed is True
@@ -1032,7 +1032,7 @@ async def test_choice_gate_and_score_gate_async_sidecar_branches() -> None:
         on_unsupported_logprobs="sidecar",
         sidecar_backend=sidecar_score,
         warm_prefix=True,
-        threshold=4.0,
+        pass_threshold=4.0,
     )
     v_s2 = await sg_warm.aevaluate("cand")
     assert v_s2.passed is True
@@ -1043,7 +1043,7 @@ async def test_choice_gate_and_score_gate_async_sidecar_branches() -> None:
         on_unsupported_logprobs="sidecar",
         sidecar_backend=sidecar_score,
         warm_prefix=False,
-        threshold=4.0,
+        pass_threshold=4.0,
     )
     v_s3 = await sg_nowarm.aevaluate("cand")
     assert v_s3.passed is True
@@ -1086,7 +1086,7 @@ async def test_choice_gate_and_score_gate_async_sidecar_branches() -> None:
         on_unsupported_logprobs="sidecar",
         sidecar_backend=sidecar_score,
         symmetric_debiasing=False,
-        threshold=4.0,
+        pass_threshold=4.0,
     )
     assert (await sg_dyn_single.aevaluate("cand")).passed is True
 
@@ -1096,7 +1096,7 @@ async def test_choice_gate_and_score_gate_async_sidecar_branches() -> None:
         on_unsupported_logprobs="sidecar",
         sidecar_backend=sidecar_score,
         warm_prefix=True,
-        threshold=4.0,
+        pass_threshold=4.0,
     )
     assert (await sg_dyn_warm.aevaluate("cand")).passed is True
 
@@ -1106,7 +1106,7 @@ async def test_choice_gate_and_score_gate_async_sidecar_branches() -> None:
         on_unsupported_logprobs="sidecar",
         sidecar_backend=sidecar_score,
         warm_prefix=False,
-        threshold=4.0,
+        pass_threshold=4.0,
     )
     assert (await sg_dyn_nowarm.aevaluate("cand")).passed is True
 
@@ -1622,7 +1622,7 @@ def test_v0150_targeted_ast_mutant_kills() -> None:
         rubric="Rate",
         min_score=1,
         max_score=2,
-        threshold=1.5,
+        pass_threshold=1.5,
         backend=StubBackend(
             forward_top_logprobs=[{"token": "1", "logprob": -0.6931}, {"token": "2", "logprob": -0.6931}],
             reverse_top_logprobs=[{"token": "2", "logprob": -0.6931}, {"token": "1", "logprob": -0.6931}],

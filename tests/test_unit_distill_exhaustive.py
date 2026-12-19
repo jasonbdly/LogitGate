@@ -161,7 +161,7 @@ def test_io_atomic_write_json_nofollow_symlink_created_during_write(
         return orig_dumps(*args, **kwargs)
 
     monkeypatch.setattr(json, "dumps", _dumps_hook)
-    with pytest.raises(ConfigurationError, match="Refusing to overwrite symlinked"):
+    with pytest.raises(ConfigurationError, match="Refusing to write MidWriteArtifact through symlink"):
         atomic_write_json_nofollow(target, {"x": 1}, artifact_name="MidWriteArtifact")
 
 
@@ -184,7 +184,7 @@ def test_io_atomic_write_json_nofollow_fd_owned_cleanup_oserror(
 
 def test_io_atomic_write_json_nofollow_unserializable_payload(tmp_path: Path) -> None:
     target = tmp_path / "unserializable.json"
-    with pytest.raises(ConfigurationError, match="Failed to save"):
+    with pytest.raises(ConfigurationError, match="Failed to serialize BadArtifact to JSON"):
         atomic_write_json_nofollow(
             target,
             {"bad": object()},

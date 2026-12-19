@@ -64,6 +64,8 @@ def test_maintenance_groundedness():
 
 ### Pytest CLI Flags & Failure Triage
 
+`@check` also accepts `save_on_fail=True`, `profile=...` (a `CalibrationProfile` or file path), and `sidecar_backend=` / `sidecar_model=` overrides.
+
 ```bash
 # Run tests against a specific backend
 pytest --logitgate-backend ollama://localhost:11434/qwen2.5:7b
@@ -147,10 +149,12 @@ metric.measure(test_case)
 print(f"Metric Passed: {metric.is_successful()} (Score: {metric.score:.4f})")
 
 # 2. System-1 Model Adapter (evaluates Yes/No, Choice, and Score without generation)
-system_one_model = LogitGateSystemOneModel(
+# Both LogitGateMetric and LogitGateSystemOneModel support `with` / `async with` and `close()` / `aclose()`.
+with LogitGateSystemOneModel(
     backend="ollama://localhost:11434/qwen2.5:7b",
-    symmetric=True,
-)
+    symmetric_debiasing=True,
+) as system_one_model:
+    pass
 ```
 
 [🔬 DeepEval Integration Details](../integrations.md)

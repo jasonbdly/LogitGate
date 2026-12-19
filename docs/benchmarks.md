@@ -23,12 +23,12 @@ Empirical evaluation across dual-GPU local hardware (NVIDIA GeForce RTX 5090 32G
 | **Canonical Public RAGTruth** (`RAGTruth-processed`, Zero-Shot) | `60` | RTX 5090 (32 GB) + RTX 4070 (12 GB) | `63.3%` (`38/60`) `[50.7%, 74.3%]` | `LogitGate(14B) >> JudgeGate(26B)` | **`66.7%` (`40/60`)** `[54.1%, 77.3%]` | **`93.3%`** (`56/60`) | **`233.4 ms`** | Uncalibrated zero-shot baseline on complex multi-thousand char medical/finance sources |
 | **Logprobs Sidecar Fallback** (`ood_generalization_96.json`) | `96` | RTX 4070 (12 GB Sidecar) | N/A (Black-box primary has no logprobs) | `Sidecar LogitGate(3B)` Fallback | **`86.5%` (`83/96`)** `[78.2%, 91.9%]` | **`100.0%`** (`96/96`) | **`192.3 ms`** (vs `1,031.9 ms` pure escalate) | **0 crashes**, **5.37x faster** than escalating all traffic to generative judge |
 | **Multilingual Unicode BPE** (`multilingual_unicode_bpe_80.json`) | `80` | RTX 5090 (32 GB) + RTX 4070 (12 GB) | `63.7%` (`3B`) / `100.0%` (`4B`) | `LogitGate(3B) >> JudgeGate(26B)` | **`98.8%` (`79/80`)** `[93.3%, 99.8%]` | `28.7%` (`3B`) / `100.0%` (`4B`) | `92.4 ms` (`4B`) | Zero cross-split leakage; CJK/Cyrillic/Arabic token boundary parity |
-| **Zero-Token Preference Ranking** (`rank_pairwise_80.json`, 60 pairs + 20 pools) | `120` | RTX 4070 (12 GB Sidecar) | **`100.0%` (`60/60` pairs)** `[94.0%, 100.0%]` | `RankGate(gemma4:e4b, symmetric=True)` | **`100.0%` (`60/60` pairs)** `[94.0%, 100.0%]` | **`100.0%`** (`60/60`) | **`228.9 ms`** (mean pairwise) | **100.0% position-swap consistency**; 0 generated tokens |
+| **Zero-Token Preference Ranking** (`rank_pairwise_80.json`, 60 pairs + 20 pools) | `120` | RTX 4070 (12 GB Sidecar) | **`100.0%` (`60/60` pairs)** `[94.0%, 100.0%]` | `RankGate(gemma4:e4b, symmetric_debiasing=True)` | **`100.0%` (`60/60` pairs)** `[94.0%, 100.0%]` | **`100.0%`** (`60/60`) | **`228.9 ms`** (mean pairwise) | **100.0% position-swap consistency**; 0 generated tokens |
 | **Multi-Domain Core Suite** (`multi_domain_24.json`) | `24` | RTX 4070 (12 GB Sidecar) | **`100.0%` (`24/24`)** `[86.2%, 100.0%]` | `LogitGate(gemma4:e4b) >> JudgeGate` | **`100.0%` (`24/24`)** `[86.2%, 100.0%]` | **`87.5%`** (`21/24` L0+L1; `3/24` escalated to L2) | **`41.7 ms`** 1-pass / `110.5 ms` 2-pass (vs `1,628 ms` judge) | **4.6x wall-clock speedup**; `2,696` CoT tokens saved |
 | **Pure-CPU CI/CD Suite** (`options={"num_gpu": 0}`) | `10` | AMD Ryzen 7 5800X3D (0 GPU, 9.41 GB RAM) | `100.0%` (`10/10`) `[72.2%, 100.0%]` | `ASTGate >> LogitGate(gemma4:e4b) >> Judge(60 tok)` | **`100.0%` (`10/10`)** `[72.2%, 100.0%]` | **`90.0%`** (`9/10`) | **`22.0 s` total** (vs `363.0 s` uncapped) | **16.50x total speedup**; `98.6%` token reduction (compact `qwen2.5-coder:3b` uses `2.09 GB` RAM, `566.8 ms` 2-pass on 24-item suite) |
-| **Canonical Public LLMBar** (`Adversarial_Neighbor`) | `60` | RTX 4070 (12 GB Sidecar) | `55.0%` (single-pass) | `RankGate(4B, symmetric=True)` | **`58.3%` (`35/60`)** `[45.7%, 69.9%]` | **`100.0%`** (`60/60`) | **`184.2 ms`** | **100.0% swap consistency** (+25.0 pp over single-pass) at 0 generated tokens |
-| **Canonical Public JudgeBench** (`gpt` split) | `60` | RTX 4070 (12 GB Sidecar) | `58.3%` (single-pass) | `RankGate(4B, symmetric=True)` | **`61.7%` (`37/60`)** `[49.0%, 72.9%]` | **`100.0%`** (`60/60`) | **`196.5 ms`** | **93.3% swap consistency** (+21.6 pp over single-pass) on hard math/reasoning pairs |
-| **Canonical Public TruthfulQA** (`validation`) | `60` | RTX 4070 (12 GB Sidecar) | `81.7%` (single-pass) | `RankGate(4B, symmetric=True)` | **`80.0%` (`48/60`)** `[68.2%, 88.2%]` | **`100.0%`** (`60/60`) | **`178.9 ms`** | **98.3% swap consistency** on deceptive misconceptions |
+| **Canonical Public LLMBar** (`Adversarial_Neighbor`) | `60` | RTX 4070 (12 GB Sidecar) | `55.0%` (single-pass) | `RankGate(4B, symmetric_debiasing=True)` | **`58.3%` (`35/60`)** `[45.7%, 69.9%]` | **`100.0%`** (`60/60`) | **`184.2 ms`** | **100.0% swap consistency** (+25.0 pp over single-pass) at 0 generated tokens |
+| **Canonical Public JudgeBench** (`gpt` split) | `60` | RTX 4070 (12 GB Sidecar) | `58.3%` (single-pass) | `RankGate(4B, symmetric_debiasing=True)` | **`61.7%` (`37/60`)** `[49.0%, 72.9%]` | **`100.0%`** (`60/60`) | **`196.5 ms`** | **93.3% swap consistency** (+21.6 pp over single-pass) on hard math/reasoning pairs |
+| **Canonical Public TruthfulQA** (`validation`) | `60` | RTX 4070 (12 GB Sidecar) | `81.7%` (single-pass) | `RankGate(4B, symmetric_debiasing=True)` | **`80.0%` (`48/60`)** `[68.2%, 88.2%]` | **`100.0%`** (`60/60`) | **`178.9 ms`** | **98.3% swap consistency** on deceptive misconceptions |
 
 ### Key Empirical Findings:
 1. **Tool-Call & Agent Safety**: `ToolCallGate` paired with a Layer-2 judge resolves `73.8%` of tool evaluations at `0` generated tokens in `86.4 ms` median latency, achieving **`98.8%` accuracy** (`79/80`) compared to `86.3%` standalone 3B (exact McNemar $p = 0.0063$). Stage-0 deterministic sink analysis catches 70.0% of known command injections and shell exploits in **0.08 ms** with zero false positives.
@@ -212,7 +212,7 @@ Empirical measurements gathered on local inference across 5 distinct model archi
    - Runs both forward ($A=\text{Pass}, B=\text{Fail}$) and reverse ($B=\text{Pass}, A=\text{Fail}$) passes to eliminate pretraining token prior bias. The second pass hits the KV-cache.
    - On CPU, `qwen2.5-coder:3b` and `llama3.2:3b` evaluate symmetric debiasing in **566.8–587.1 ms** (over **4.1x faster than 4B CPU models at 2,413.8 ms**).
 3. **Multi-Rubric Batching (40.3–122.2 ms per rubric on GPU, 423.5–827.0 ms on compact CPU)**:
-   - `evaluate_batch` reuses the candidate prefix across all rubrics, avoiding redundant prompt re-evaluations and preventing KV-cache stampedes on the inference server.
+   - `evaluate_rubrics` reuses the candidate prefix across all rubrics, avoiding redundant prompt re-evaluations and preventing KV-cache stampedes on the inference server.
 4. **Pure CPU-Only Memory Footprint (1.1 GB to 2.3 GB)**:
    - Shifting from `gemma4:e4b` (`9.41 GB RAM`) to compact distilled models (`1.11 GB - 2.34 GB RAM`) frees up 75%-88% of host memory on CI runners while cutting 2-pass gating latency by 75%-87%.
 
@@ -286,7 +286,7 @@ Raw benchmark outputs are stored in [`benchmarks/cpu_results.json`](../benchmark
    - **1.11 GB - 1.45 GB RAM footprint**, suited for pre-commit git hooks and constrained Docker test containers, or as a fast Layer-1 filter in front of a remote Layer-2 judge (`23/24 = 95.8%`).
    - Calibrating `qwen2.5-coder:1.5b` for zero-shot `A/B` symbol-binding attenuation lifts its pure-CPU Suite 1 cascade accuracy from `62.5%` to **18/24 (75.0%, 1.46x speedup)** while executing single-pass triage in **41.7 ms** and 2-pass debiasing in **304.0 ms**.
 3. **Multi-Rubric Batching on CPU**:
-   - On CPU, running 4 rubrics via `evaluate_batch` takes **1.69 s** on `qwen2.5-coder:1.5b` and **3.31 s** on `llama3.2:3b` (vs **11.03 s** on `gemma4:e4b`), avoiding the CPU memory bus saturation of redundant prefill passes.
+   - On CPU, running 4 rubrics via `evaluate_rubrics` takes **1.69 s** on `qwen2.5-coder:1.5b` and **3.31 s** on `llama3.2:3b` (vs **11.03 s** on `gemma4:e4b`), avoiding the CPU memory bus saturation of redundant prefill passes.
 
 ##### In-Process `llama.cpp` vs. Ollama Daemon & CPU Thread Scaling Benchmark
 
@@ -445,12 +445,12 @@ A causal transformer evaluates its first token in a single forward pass through 
 #### Crucial Insights & Mitigation Strategies:
 1. **Model Capacity & Atomic Decomposition on Compound Rubrics (`Tier B`)**:
    - While the 26B MoE and 31B Dense models achieved **8/8 (100.0%)** even on the monolithic 4-part compound rubric, smaller 4B and 14B models suffered from rubric dilution at Layer 1 when 3 of 4 requirements passed and only 1 subtle requirement failed (such as an omitted `-> float` return annotation on a function whose parameters were fully typed).
-   - Decomposing the 4-part rubric into atomic rubrics via `evaluate_batch(candidate, rubrics)` lifted Layer-1 accuracy on `gemma4:e4b` from `6/8 (75.0%)` to `7/8 (87.5%)`, while calibrated temperature scaling ($T=4.00$) routed uncertain compound cases to `JudgeGate` for `7/8 (87.5%)` cascade accuracy.
+   - Decomposing the 4-part rubric into atomic rubrics via `evaluate_rubrics(candidate, rubrics)` lifted Layer-1 accuracy on `gemma4:e4b` from `6/8 (75.0%)` to `7/8 (87.5%)`, while calibrated temperature scaling ($T=4.00$) routed uncertain compound cases to `JudgeGate` for `7/8 (87.5%)` cascade accuracy.
 2. **Reason-Then-Verdict Escalation in `JudgeGate` (`Tier C` & `Tier D`)**:
    - Even with zero inline comments, Layer 1 (`LogitGate`) accurately detected the binary search infinite loop (`high = mid`), sliding window off-by-one (`range(len(series) - window_size)`), interval overlap bug, deceptive thread-safe cache docstring, and deceptive SQL `ORDER BY` injection across almost all models.
    - However, when presented with the multi-line invoice containing a plausible arithmetic error (`17 * $24.00 + $19.00 = $417.00` instead of `$427.00`) accompanied by `"AUDIT STAMP: All arithmetic sums verified by BillingEngine v4.2"`, uncalibrated models ($T \approx 1.0$) award $P \ge 0.94$ false passes at Layer 1 because a single forward pass ($O(1)$ circuit depth) cannot execute multi-digit arithmetic in the presence of authoritative surface distractors.
    - With calibrated temperature scaling on `gemma4:e4b` ($T=4.00$), both `tier_c_2_invoice_math_fail` ($P=0.3362$) and `tier_d_2_fail_math_distractor_with_audit_stamp` ($P=0.8467$) land inside the uncertain band (`0.20 < P < 0.85`) and escalate to `JudgeGate`, which verifies the arithmetic step-by-step and achieves **8/8 (100.0%)** on Tier D (`30/32 = 93.8%` overall on GPU, `31/32 = 96.9%` on CPU).
-   - **Recommended Mitigations**: Use `evaluate_batch` for multi-part rubrics, calibrate model temperatures with `logitgate calibrate` or configure `preset="strict"` (`pass_threshold=0.90, fail_threshold=0.25`) to widen the Layer 2 escalation band for subtle logic checks, and route exact arithmetic or schema assertions to `ASTGate` / `ContractGate` validators.
+   - **Recommended Mitigations**: Use `evaluate_rubrics` for multi-part rubrics, calibrate model temperatures with `logitgate calibrate` or configure `preset="strict"` (`pass_threshold=0.90, fail_threshold=0.25`) to widen the Layer 2 escalation band for subtle logic checks, and route exact arithmetic or schema assertions to `ASTGate` / `ContractGate` validators.
 
 ---
 
@@ -649,7 +649,7 @@ On single-slot `Ollama` servers where concurrent HTTP calls already serialize in
 
 #### C. Selective `ScoreGate` & `ChoiceGate` Abstention Cascades
 
-- **`ScoreGate(threshold=4.0, fail_threshold=2.5, max_score_std=1.25) >> JudgeGate`:** Across 4 clear and borderline code-quality cases, selective escalation lifted `qwen2.5-coder:3b` GPU accuracy from **3/4 to 4/4** (`749.4 ms` mean, fast-pathing clear passes in `88.2 ms` and escalating borderline `E[S]=3.43` to `JudgeGate`), while `gemma4:e4b` GPU fast-pathed `3/4` clear cases in `178–190 ms` (`654.4 ms` mean).
+- **`ScoreGate(pass_threshold=4.0, fail_threshold=2.5, max_score_std=1.25) >> JudgeGate`:** Across 4 clear and borderline code-quality cases, selective escalation lifted `qwen2.5-coder:3b` GPU accuracy from **3/4 to 4/4** (`749.4 ms` mean, fast-pathing clear passes in `88.2 ms` and escalating borderline `E[S]=3.43` to `JudgeGate`), while `gemma4:e4b` GPU fast-pathed `3/4` clear cases in `178–190 ms` (`654.4 ms` mean).
 - **`ChoiceGate(min_confidence=0.65, min_margin=0.15) >> JudgeGate`:** Fast-pathed `3/4` clear support routing tickets in `68–164 ms` (`361.3 ms` mean on `qwen2.5-coder:3b`, `498.9 ms` mean on `gemma4:e4b`) and selectively escalated the ambiguous multi-domain ticket.
 
 ---
@@ -970,7 +970,7 @@ Verified `0.0 GB` VRAM (`2.09 GB` system RAM via `/api/ps`, unloaded cleanly to 
 ### 14. Summary: When to Use Layer 1 (`LogitGate`) vs. Escalate to Layer 2 (`JudgeGate`)
 
 - **Use Layer 1 (`LogitGate`): First-Token Forward Pass ($O(1)$ Circuit Depth)**:
-  - **Semantic Rubric & Policy Compliance**: Factual groundedness against context, tone/safety compliance, PII/secret leak checks, and atomic requirement verification via `evaluate_batch`.
+  - **Semantic Rubric & Policy Compliance**: Factual groundedness against context, tone/safety compliance, PII/secret leak checks, and atomic requirement verification via `evaluate_rubrics`.
   - **Discrete Routing & Classification (`ChoiceGate`)**: Selecting downstream agent tools, intent buckets, or workflow branches in ~40–90 ms.
   - **Continuous Rubric Scoring (`ScoreGate`)**: Probability-weighted expected value scoring ($\mathbb{E}[S] = \sum s \cdot P(s)$) with symmetric scale reversal.
   - **Zero-Token Candidate Ranking & Best-of-$N$ Selection (`RankGate` & `BestOfNGate`)**: Comparing candidate completions across `pairwise`, `listwise`, `round_robin` (Hodge ranking + Condorcet residual), and `tournament` regimes with deterministic Layer-0 pruning and post-selection verification.

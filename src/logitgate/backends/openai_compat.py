@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -11,15 +13,27 @@ from logitgate.backends.base import (
     LogitBackend,
     _HTTPClientMixin,
     _response_detail,
-    strip_reasoning_blocks,
+    build_single_token_system_prompt,
+    extract_openai_chat_content,
+    extract_openai_chat_logprobs,
     translate_transport_errors,
 )
 from logitgate.debiasing.softmax import has_any_target_token
 from logitgate.exceptions import (
-    BackendError,
     ConfigurationError,
     UnsupportedLogprobsError,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _TokenizePlan:
+    """Lookup plan returned by `_prepare_tokenize_lookup`."""
+
+    should_query: bool
+    cached_bias: dict[str, int] | None = None
+    cache_key: tuple[str, ...] = ()
+    variants: tuple[str, ...] = ()
+    urls: tuple[str, ...] = ()
 
 
 class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
@@ -89,11 +103,37 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
     def __repr__(self) -> str:
         return f"OpenAICompatBackend(model='{self.model}', base_url='{self.base_url}')"
 
+    def backend_spec(self) -> str:
+        host = self.base_url.replace("https://", "").replace("http://", "").rstrip("/")
+        scheme = "openai" if self.base_url.startswith("https://") else "vllm"
+        if scheme == "openai" and host == "api.openai.com/v1":
+            return f"openai://{self.model}" if self.model else "openai://api.openai.com/v1"
+        return f"{scheme}://{host}/{self.model}" if self.model else f"{scheme}://{host}"
+
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
+
+    def _assert_logprobs_supported(self) -> None:
+        if not self.supports_logprobs:
+            raise UnsupportedLogprobsError(
+                f"{self.service_name} at {self.base_url} is configured with supports_logprobs=False"
+            )
+
+    def _raise_if_response_missing_logprobs(self, resp_data: Any) -> None:
+        if (
+            isinstance(resp_data, dict)
+            and isinstance(resp_data.get("choices"), list)
+            and resp_data["choices"]
+            and isinstance(resp_data["choices"][0], dict)
+            and resp_data["choices"][0].get("logprobs") in (None, {})
+        ):
+            raise UnsupportedLogprobsError(
+                f"{self.service_name} at {self.base_url} returned response with "
+                f"logprobs={resp_data['choices'][0].get('logprobs')!r}"
+            )
 
     def build_query_payload(
         self,
@@ -102,20 +142,13 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
         allowed_tokens: list[str] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        if allowed_tokens:
-            clean_tokens = [t.strip() for t in allowed_tokens if isinstance(t, str) and t.strip()]
-            tokens_hint = f" ({', '.join(clean_tokens)})" if clean_tokens else ""
-            effective_top_k = min(max(top_k, 2 * len(clean_tokens)), 20)
-        else:
-            tokens_hint = ""
-            effective_top_k = min(top_k, 20)
+        system_prompt, effective_top_k, _ = build_single_token_system_prompt(
+            allowed_tokens, top_k, max_top_k=20
+        )
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": [
-                {
-                    "role": "system",
-                    "content": f"Respond with a single character only{tokens_hint}. Do not think or explain.",
-                },
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
             ],
             "max_tokens": 1,
@@ -123,10 +156,10 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
             "logprobs": True,
             "top_logprobs": effective_top_k,
         }
-        if getattr(self, "suppress_thinking", False):
-            if getattr(self, "_supports_reasoning_effort", True) and "reasoning_effort" not in kwargs:
+        if self.suppress_thinking:
+            if self._supports_reasoning_effort and "reasoning_effort" not in kwargs:
                 payload["reasoning_effort"] = "none"
-            if getattr(self, "_use_chat_template_no_think", False) and "chat_template_kwargs" not in kwargs:
+            if self._use_chat_template_no_think and "chat_template_kwargs" not in kwargs:
                 payload["chat_template_kwargs"] = {"enable_thinking": False}
         logit_bias = kwargs.get("logit_bias", self.logit_bias)
         if logit_bias is not None:
@@ -134,6 +167,23 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
         for k, v in kwargs.items():
             if k not in payload and k != "logit_bias" and k not in EXCLUDED_INTERNAL_KWARGS:
                 payload[k] = v
+        return payload
+
+    def _build_generate_payload(
+        self,
+        prompt: str,
+        max_tokens: int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.0,
+        }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        filtered_kwargs = {k: v for k, v in kwargs.items() if k not in EXCLUDED_INTERNAL_KWARGS}
+        payload.update(filtered_kwargs)
         return payload
 
     @staticmethod
@@ -180,24 +230,23 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
                     variants.append(cand)
         return tuple(clean), variants
 
-    def _prepare_tokenize_lookup(
-        self, allowed_tokens: list[str] | None
-    ) -> tuple[bool, dict[str, int] | None, tuple[str, ...], list[str], list[str]]:
-        """Returns (should_query, cached_bias, cache_key, variants, urls)."""
-        if (
-            not getattr(self, "auto_logit_bias", False)
-            or not getattr(self, "_auto_logit_bias_supported", True)
-            or not allowed_tokens
-        ):
-            return False, None, (), [], []
+    def _prepare_tokenize_lookup(self, allowed_tokens: list[str] | None) -> _TokenizePlan:
+        """Builds a lookup plan for resolving auto_logit_bias token IDs."""
+        if not self.auto_logit_bias or not self._auto_logit_bias_supported or not allowed_tokens:
+            return _TokenizePlan(should_query=False)
         cache_key, variants = self._token_variants(allowed_tokens)
         if not cache_key:
-            return False, None, (), [], []
+            return _TokenizePlan(should_query=False)
         with self._http_lock:
             cached = self._logit_bias_cache.get(cache_key)
         if cached is not None:
-            return False, cached, cache_key, [], []
-        return True, None, cache_key, variants, self._tokenize_urls()
+            return _TokenizePlan(should_query=False, cached_bias=cached, cache_key=cache_key)
+        return _TokenizePlan(
+            should_query=True,
+            cache_key=cache_key,
+            variants=tuple(variants),
+            urls=tuple(self._tokenize_urls()),
+        )
 
     @staticmethod
     def _parse_tokenize_response(resp: httpx.Response) -> tuple[bool, int | None]:
@@ -229,14 +278,14 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
         return bias_map
 
     def _resolve_auto_logit_bias_sync(self, allowed_tokens: list[str] | None) -> dict[str, int] | None:
-        should_query, cached, cache_key, variants, urls = self._prepare_tokenize_lookup(allowed_tokens)
-        if not should_query:
-            return cached
+        plan = self._prepare_tokenize_lookup(allowed_tokens)
+        if not plan.should_query:
+            return plan.cached_bias
         token_ids: set[int] = set()
         working_url: str | None = None
         working_mode: str | None = None
-        for variant in variants:
-            req_urls = [working_url] if working_url is not None else urls
+        for variant in plan.variants:
+            req_urls: Sequence[str] = (working_url,) if working_url is not None else plan.urls
             req_payloads = self._tokenize_payloads(variant, mode=working_mode)
             matched = False
             for url in req_urls:
@@ -258,17 +307,17 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
             if not matched:
                 self._auto_logit_bias_supported = False
                 return None
-        return self._finalize_logit_bias(cache_key, token_ids)
+        return self._finalize_logit_bias(plan.cache_key, token_ids)
 
     async def _resolve_auto_logit_bias_async(self, allowed_tokens: list[str] | None) -> dict[str, int] | None:
-        should_query, cached, cache_key, variants, urls = self._prepare_tokenize_lookup(allowed_tokens)
-        if not should_query:
-            return cached
+        plan = self._prepare_tokenize_lookup(allowed_tokens)
+        if not plan.should_query:
+            return plan.cached_bias
         token_ids: set[int] = set()
         working_url: str | None = None
         working_mode: str | None = None
-        for variant in variants:
-            req_urls = [working_url] if working_url is not None else urls
+        for variant in plan.variants:
+            req_urls: Sequence[str] = (working_url,) if working_url is not None else plan.urls
             req_payloads = self._tokenize_payloads(variant, mode=working_mode)
             matched = False
             for url in req_urls:
@@ -290,15 +339,15 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
             if not matched:
                 self._auto_logit_bias_supported = False
                 return None
-        return self._finalize_logit_bias(cache_key, token_ids)
+        return self._finalize_logit_bias(plan.cache_key, token_ids)
 
     def _build_chat_template_fallback_payload(
         self, payload: dict[str, Any], lps: list[dict[str, Any]], allowed_tokens: list[str] | None, kwargs: dict[str, Any]
     ) -> dict[str, Any] | None:
         if not (
-            getattr(self, "suppress_thinking", False)
-            and getattr(self, "_supports_chat_template_no_think", True)
-            and not getattr(self, "_use_chat_template_no_think", False)
+            self.suppress_thinking
+            and self._supports_chat_template_no_think
+            and not self._use_chat_template_no_think
             and "chat_template_kwargs" not in kwargs
             and self._is_thinking_prefill_trap(lps, allowed_tokens)
         ):
@@ -322,44 +371,16 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
         return None
 
     def _extract_top_logprobs_from_response(self, data: dict[str, Any]) -> list[dict[str, Any]]:
-        if not isinstance(data, dict):
-            raise BackendError(
-                f"{self.service_name} at {self.base_url} returned non-object JSON payload: {type(data).__name__}"
-            )
-        choices = data.get("choices")
-        if not choices or not isinstance(choices, list) or not isinstance(choices[0], dict):
-            return []
-        logprobs = choices[0].get("logprobs")
-        if not logprobs or not isinstance(logprobs, dict):
-            return []
-        content_logprobs = logprobs.get("content")
-        if not content_logprobs or not isinstance(content_logprobs, list) or not isinstance(content_logprobs[0], dict):
-            return []
-        top_logprobs = content_logprobs[0].get("top_logprobs")
-        if not top_logprobs or not isinstance(top_logprobs, list):
-            return []
-        return [
-            {
-                "token": str(item.get("token") or ""),
-                "logprob": float(item["logprob"]),
-            }
-            for item in top_logprobs
-            if isinstance(item, dict) and item.get("logprob") is not None
-        ]
+        return extract_openai_chat_logprobs(
+            data,
+            source_label=f"{self.service_name} at {self.base_url}",
+            require_token_key=False,
+            allow_legacy_top_logprobs=False,
+        )
 
     @staticmethod
     def _extract_chat_completion(data: Any) -> tuple[str, int]:
-        if not isinstance(data, dict):
-            raise BackendError(f"OpenAI-compatible server returned non-object JSON payload: {type(data).__name__}")
-        choices = data.get("choices")
-        content = ""
-        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-            msg = choices[0].get("message")
-            if isinstance(msg, dict) and msg.get("content") is not None:
-                content = str(msg["content"])
-        usage = data.get("usage")
-        tokens = int(usage.get("completion_tokens") or 0) if isinstance(usage, dict) else 0
-        return strip_reasoning_blocks(content), tokens
+        return extract_openai_chat_content(data, source_label="OpenAI-compatible server")
 
     @translate_transport_errors
     def query_top_logprobs(
@@ -369,10 +390,7 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
         allowed_tokens: list[str] | None = None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
-        if not getattr(self, "supports_logprobs", True):
-            raise UnsupportedLogprobsError(
-                f"{self.service_name} at {self.base_url} is configured with supports_logprobs=False"
-            )
+        self._assert_logprobs_supported()
         url = f"{self.base_url}/chat/completions"
         payload = self.build_query_payload(
             prompt, top_k=top_k, allowed_tokens=allowed_tokens, **kwargs
@@ -395,16 +413,7 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
                 resp = self._post_with_retry(url, json=payload, headers=self._headers())
         resp.raise_for_status()
         resp_data = resp.json()
-        if (
-            isinstance(resp_data, dict)
-            and isinstance(resp_data.get("choices"), list)
-            and resp_data["choices"]
-            and isinstance(resp_data["choices"][0], dict)
-            and resp_data["choices"][0].get("logprobs") in (None, {})
-        ):
-            raise UnsupportedLogprobsError(
-                f"{self.service_name} at {self.base_url} returned response with logprobs={resp_data['choices'][0].get('logprobs')!r}"
-            )
+        self._raise_if_response_missing_logprobs(resp_data)
         lps = self._extract_top_logprobs_from_response(resp_data)
         fb_payload = self._build_chat_template_fallback_payload(payload, lps, allowed_tokens, kwargs)
         if fb_payload is not None:
@@ -422,10 +431,7 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
         allowed_tokens: list[str] | None = None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
-        if not getattr(self, "supports_logprobs", True):
-            raise UnsupportedLogprobsError(
-                f"{self.service_name} at {self.base_url} is configured with supports_logprobs=False"
-            )
+        self._assert_logprobs_supported()
         url = f"{self.base_url}/chat/completions"
         payload = self.build_query_payload(
             prompt, top_k=top_k, allowed_tokens=allowed_tokens, **kwargs
@@ -448,16 +454,7 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
                 resp = await self._apost_with_retry(url, json=payload, headers=self._headers())
         resp.raise_for_status()
         resp_data = resp.json()
-        if (
-            isinstance(resp_data, dict)
-            and isinstance(resp_data.get("choices"), list)
-            and resp_data["choices"]
-            and isinstance(resp_data["choices"][0], dict)
-            and resp_data["choices"][0].get("logprobs") in (None, {})
-        ):
-            raise UnsupportedLogprobsError(
-                f"{self.service_name} at {self.base_url} returned response with logprobs={resp_data['choices'][0].get('logprobs')!r}"
-            )
+        self._raise_if_response_missing_logprobs(resp_data)
         lps = self._extract_top_logprobs_from_response(resp_data)
         fb_payload = self._build_chat_template_fallback_payload(payload, lps, allowed_tokens, kwargs)
         if fb_payload is not None:
@@ -470,15 +467,7 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
     @translate_transport_errors
     def generate(self, prompt: str, max_tokens: int | None = None, **kwargs: Any) -> tuple[str, int]:
         url = f"{self.base_url}/chat/completions"
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.0,
-        }
-        if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
-        filtered_kwargs = {k: v for k, v in kwargs.items() if k not in EXCLUDED_INTERNAL_KWARGS}
-        payload.update(filtered_kwargs)
+        payload = self._build_generate_payload(prompt, max_tokens=max_tokens, **kwargs)
         resp = self._post_with_retry(url, json=payload, headers=self._headers())
         resp.raise_for_status()
         return self._extract_chat_completion(resp.json())
@@ -486,15 +475,7 @@ class OpenAICompatBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
     @translate_transport_errors
     async def agenerate(self, prompt: str, max_tokens: int | None = None, **kwargs: Any) -> tuple[str, int]:
         url = f"{self.base_url}/chat/completions"
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.0,
-        }
-        if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
-        filtered_kwargs = {k: v for k, v in kwargs.items() if k not in EXCLUDED_INTERNAL_KWARGS}
-        payload.update(filtered_kwargs)
+        payload = self._build_generate_payload(prompt, max_tokens=max_tokens, **kwargs)
         resp = await self._apost_with_retry(url, json=payload, headers=self._headers())
         resp.raise_for_status()
         return self._extract_chat_completion(resp.json())

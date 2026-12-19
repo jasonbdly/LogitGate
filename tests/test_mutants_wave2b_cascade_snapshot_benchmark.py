@@ -24,6 +24,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from logitgate._io import atomic_write_text_nofollow as _atomic_write_text
+
 # Explicit imports of all 7 target modules for mutation_audit mapping
 from logitgate.backends.base import (
     GenerativeBackend,
@@ -66,7 +68,6 @@ from logitgate.gates.rank_gate import BestOfNGate, RankGate
 from logitgate.models import DecisionStatus, LayerTrace, Verdict
 from logitgate.snapshot import (
     VerdictSnapshot,
-    _atomic_write_text,
     _should_log_console_notice,
     persist_failure_snapshot,
     reset_snapshot_notices,
@@ -175,17 +176,17 @@ def test_snapshot_atomic_write_symlink_and_cleanup(tmp_path: Path) -> None:
     symlink_file = tmp_path / "symlink_file.json"
     symlink_file.symlink_to(target_file)
 
-    with pytest.raises(ConfigurationError, match="Refusing to write VerdictSnapshot through symlink"):
+    with pytest.raises(ConfigurationError, match="Refusing to write .* through symlink"):
         _atomic_write_text(symlink_file, "data")
 
     symlink_dir = tmp_path / "symlink_dir"
     symlink_dir.symlink_to(tmp_path, target_is_directory=True)
-    with pytest.raises(ConfigurationError, match="Refusing to write VerdictSnapshot through symlink"):
+    with pytest.raises(ConfigurationError, match="Refusing to write .* under symlinked directory"):
         _atomic_write_text(symlink_dir / "test.json", "data")
 
     # 2. Cleanup on write error (lines 58-68)
     real_out = tmp_path / "out.json"
-    with patch("os.fdopen", side_effect=OSError("Disk full")), pytest.raises(OSError, match="Disk full"):
+    with patch("os.fdopen", side_effect=OSError("Disk full")), pytest.raises(ConfigurationError, match="Disk full"):
         _atomic_write_text(real_out, "content")
 
 
@@ -668,11 +669,11 @@ def test_cascade_init_validation_and_cleanup(tmp_path: Path) -> None:
         Cascade([ASTGate(syntax=True)], fuse_logits="true")  # type: ignore[arg-type]
 
     # Line 214-221: invalid prior_weight
-    with pytest.raises(ConfigurationError, match="prior_weight must be between 0.0 and 1.0"):
+    with pytest.raises(ConfigurationError, match=r"prior_weight must be in \[0\.0, 1\.0\]"):
         Cascade([ASTGate(syntax=True)], prior_weight=-0.1)
-    with pytest.raises(ConfigurationError, match="prior_weight must be between 0.0 and 1.0"):
+    with pytest.raises(ConfigurationError, match=r"prior_weight must be in \[0\.0, 1\.0\]"):
         Cascade([ASTGate(syntax=True)], prior_weight=1.5)
-    with pytest.raises(ConfigurationError, match="prior_weight must be a float between 0.0 and 1.0"):
+    with pytest.raises(ConfigurationError, match="prior_weight"):
         Cascade([ASTGate(syntax=True)], prior_weight="invalid")  # type: ignore[arg-type]
 
     # Lines 226-229: owns_sink closed on cache error
@@ -1432,10 +1433,13 @@ def test_mutant_killers_snapshot_round2(tmp_path: Path) -> None:
             "backend": "stub://default",
         },
     )
-    gate_built, _ = snap_best_post._build_replay_gate(snap_best_post.gate_config, "stub://default", None)
-    assert isinstance(gate_built.post_gate, JudgeGate)  # Kills mutant line 515 !
+    from logitgate.gates.best_of_n import BestOfNGate
 
-    # 4. Line 557: c_b is not best_gate.backend
+    handle_post = snap_best_post._build_replay_gate(snap_best_post.gate_config, "stub://default", None)
+    assert isinstance(handle_post.gate, BestOfNGate)
+    assert isinstance(handle_post.gate.post_gate, JudgeGate)  # Kills mutant line 515 !
+
+    # 4. Line 557: owned_backends excludes shared main_b when pre_gate reuses it
     main_b = StubBackend()
     snap_shared_b = VerdictSnapshot(
         rubric="R",
@@ -1446,8 +1450,8 @@ def test_mutant_killers_snapshot_round2(tmp_path: Path) -> None:
             "pre_gate_config": {"gate_type": "LogitGate", "rubric": "Pre"},
         },
     )
-    best_built, _ = snap_shared_b._build_replay_gate(snap_shared_b.gate_config, main_b, None)
-    assert best_built._replay_extra_backends == []  # Kills mutant line 557 !
+    handle_shared = snap_shared_b._build_replay_gate(snap_shared_b.gate_config, main_b, None)
+    assert main_b not in handle_shared.owned_backends
 
     # 5. Line 579: isinstance(rubrics, list) and rubrics
     snap_empty_rubrics = VerdictSnapshot(
@@ -1456,9 +1460,9 @@ def test_mutant_killers_snapshot_round2(tmp_path: Path) -> None:
         verdict=failed_v,
         gate_config={"rubrics": []},
     )
-    gate_single, _ = snap_empty_rubrics._build_replay_gate(snap_empty_rubrics.gate_config, main_b, None)
-    assert isinstance(gate_single, LogitGate)
-    assert not isinstance(gate_single, MultiRubricGate)  # Kills mutant line 579 !
+    handle_single = snap_empty_rubrics._build_replay_gate(snap_empty_rubrics.gate_config, main_b, None)
+    assert isinstance(handle_single.gate, LogitGate)
+    assert not isinstance(handle_single.gate, MultiRubricGate)  # Kills mutant line 579 !
 
 
 def test_mutant_killers_cascade_round2() -> None:

@@ -2,21 +2,27 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, cast
 
-from typing_extensions import Self
-
+from logitgate._validation import require_bool, require_non_empty_str, require_unit_float
 from logitgate.backends.base import LogitBackend, infer_backend_spec
-from logitgate.calibration.lifecycle import _same_nonzero_sign
+from logitgate.calibration.lifecycle import _same_nonzero_sign, _validate_optional_bool
+from logitgate.config import get_default_save_on_fail
 from logitgate.debiasing.permutation import compute_shannon_entropy
 from logitgate.debiasing.softmax import clamped_sigmoid
 from logitgate.exceptions import ConfigurationError
-from logitgate.gates.base import TIER_GENERATIVE, TIER_LOGIT, BaseGate, EscalationPolicy
+from logitgate.gates.base import (
+    TIER_GENERATIVE,
+    TIER_LOGIT,
+    BaseGate,
+    EscalationPolicy,
+    _safe_aclose,
+    _safe_close,
+)
 from logitgate.gates.logit_gate import (
     UnsupportedLogprobsPolicy,
-    _call_resolve_logit_backend,
     _validate_rag_context_and_query,
 )
 from logitgate.models import DecisionStatus, LayerTrace, Verdict
@@ -27,6 +33,9 @@ from logitgate.snapshot import persist_failure_snapshot
 # drivers differ only in whether they call `gate.evaluate` or `await gate.aevaluate`.
 _GateCall = tuple[BaseGate, Any, dict[str, Any]]
 _Pipeline = Generator[_GateCall, Verdict, Verdict]
+_MISSING = object()
+_L1_SHORTHAND_KEYS = ("pass_threshold", "fail_threshold", "logit_temperature", "profile")
+_L2_SHORTHAND_KEYS = ("trigger",)
 
 
 def _should_escalate(
@@ -90,6 +99,35 @@ def _select_upstream_logit_trace(upstream: Verdict | None) -> LayerTrace | None:
     return min(pool, key=lambda tr: float(tr.log_odds_pass))  # type: ignore[arg-type]
 
 
+def _extract_gate_args(
+    positional_gates: tuple[BaseGate | Sequence[BaseGate] | None, ...],
+    kw_gates: Any,
+) -> list[BaseGate] | None:
+    """Normalizes positional `*gates` or keyword `gates=...` into a list of gates or `None`."""
+    if positional_gates and kw_gates is not _MISSING:
+        raise ConfigurationError("Pass gates either positionally or via 'gates=', not both")
+    if positional_gates:
+        if len(positional_gates) == 1:
+            first = positional_gates[0]
+            if first is None:
+                return None
+            if isinstance(first, BaseGate):
+                return [first]
+            if isinstance(first, Sequence) and not isinstance(first, (str, bytes, bytearray)):
+                return list(first)
+            raise ConfigurationError("Cascade gates must all inherit from BaseGate")
+        return list(positional_gates)  # type: ignore[arg-type]
+    if kw_gates is not _MISSING:
+        if kw_gates is None:
+            return None
+        if isinstance(kw_gates, BaseGate):
+            return [kw_gates]
+        if isinstance(kw_gates, Sequence) and not isinstance(kw_gates, (str, bytes, bytearray)):
+            return list(kw_gates)
+        raise ConfigurationError("gates must be a sequence of BaseGate instances")
+    return None
+
+
 def fuse_escalated_verdict(
     upstream: Verdict | None,
     verdict: Verdict,
@@ -106,14 +144,7 @@ def fuse_escalated_verdict(
     and non-trivial (``abs(z1) >= 1.0``), blending ``(1 - w) * z2 + w * clamp(z1, -2, 2)``
     breaks the tie using Tier 1's debiased semantic signal without overriding decisive critiques.
     """
-    if (
-        isinstance(prior_weight, bool)
-        or not isinstance(prior_weight, (int, float))
-        or not math.isfinite(float(prior_weight))
-        or not (0.0 <= float(prior_weight) <= 1.0)
-    ):
-        raise ConfigurationError(f"prior_weight must be between 0.0 and 1.0, got {prior_weight!r}")
-    w = float(prior_weight)
+    w = require_unit_float(prior_weight, "prior_weight")
     fallback_prob = (
         verdict.probability
         if verdict.probability is not None
@@ -185,7 +216,8 @@ class Cascade(BaseGate):
     containing every layer's trace.
 
     Args:
-        gates: Ordered sequence of gate instances to execute sequentially.
+        *gates: Ordered gate instances (either variadic ``Cascade(g1, g2)``, a single
+            sequence ``Cascade([g1, g2])``, or via keyword ``Cascade(gates=[g1, g2])``).
         name: Identifier for this cascade pipeline.
         fuse_logits: Whether to fuse permutation-consistent Tier-1 log-odds with an
             uncertain/permutation-split Tier-2 critique. Defaults to ``True``.
@@ -199,9 +231,8 @@ class Cascade(BaseGate):
 
     def __init__(
         self,
-        gates: Sequence[BaseGate] | None = None,
+        *gates: BaseGate | Sequence[BaseGate] | None,
         name: str = "Cascade",
-        *,
         rubric: str | None = None,
         backend: Any = None,
         model: str | None = None,
@@ -212,7 +243,7 @@ class Cascade(BaseGate):
         prior_weight: float = 0.30,
         telemetry_sink: Any = None,
         cache: Any = None,
-        save_failures: bool | None = None,
+        save_on_fail: bool | None = None,
         context: str | Sequence[str] | None = None,
         query: str | None = None,
         on_unsupported_logprobs: UnsupportedLogprobsPolicy = "raise",
@@ -223,97 +254,125 @@ class Cascade(BaseGate):
         from logitgate.cache import resolve_verdict_cache
         from logitgate.telemetry.sinks import resolve_telemetry_sink
 
+        require_non_empty_str(name, "name")
+        require_bool(fuse_logits, "fuse_logits")
+        pw = require_unit_float(prior_weight, "prior_weight")
+        effective_save_on_fail = _validate_optional_bool("save_on_fail", save_on_fail)
         _validate_rag_context_and_query(context, query)
         if on_unsupported_logprobs not in ("raise", "escalate", "sidecar"):
             raise ConfigurationError(
                 f"Invalid on_unsupported_logprobs '{on_unsupported_logprobs}'. "
                 f"Must be one of ['raise', 'escalate', 'sidecar']"
             )
-        if on_unsupported_logprobs == "sidecar" and sidecar_backend is None:
-            raise ConfigurationError("sidecar_backend is required when on_unsupported_logprobs='sidecar'")
+
+        kw_gates = kwargs.pop("gates", _MISSING)
+        explicit_gates = _extract_gate_args(gates, kw_gates)
 
         owns_gates = False
-        if gates is None:
-            if rubric is not None:
-                from logitgate.gates.judge_gate import JudgeGate
-                from logitgate.gates.logit_gate import LogitGate
-
-                l1_kw: dict[str, Any] = {
-                    "backend": backend,
-                    "model": model,
-                    "distillation_bundle": distillation_bundle,
-                    "context": context,
-                    "query": query,
-                    "on_unsupported_logprobs": on_unsupported_logprobs,
-                    "sidecar_backend": sidecar_backend,
-                    "sidecar_model": sidecar_model,
-                }
-                for k in ("pass_threshold", "fail_threshold", "logit_temperature", "profile"):
-                    if k in kwargs:
-                        l1_kw[k] = kwargs[k]
-                l1 = LogitGate(rubric=rubric, **l1_kw)
-                l2_kw: dict[str, Any] = {
-                    "backend": judge_backend,
-                    "model": judge_model,
-                    "context": context,
-                    "query": query,
-                }
-                if "trigger" in kwargs:
-                    l2_kw["trigger"] = kwargs["trigger"]
-                l2 = JudgeGate(rubric=rubric, **l2_kw)
-                resolved_gates: list[BaseGate] = [l1, l2]
-                owns_gates = True
-            else:
-                raise ConfigurationError("Cascade requires at least one gate")
+        resolved_sidecar: LogitBackend | None = None
+        eff_sidecar_model: str | None = sidecar_model
+        if explicit_gates is not None:
+            if (
+                on_unsupported_logprobs != "raise"
+                or sidecar_backend is not None
+                or sidecar_model is not None
+            ):
+                raise ConfigurationError(
+                    "on_unsupported_logprobs, sidecar_backend, and sidecar_model cannot be "
+                    "passed with explicit gates; configure them on the Layer-1 gate instead."
+                )
+            if kwargs:
+                unknown = ", ".join(sorted(kwargs))
+                raise ConfigurationError(f"Unrecognized keyword argument(s) for Cascade: {unknown}")
+            resolved_gates = explicit_gates
         else:
-            resolved_gates = list(gates)
+            if rubric is None:
+                if kwargs:
+                    unknown = ", ".join(sorted(kwargs))
+                    raise ConfigurationError(f"Unrecognized keyword argument(s) for Cascade: {unknown}")
+                raise ConfigurationError("Cascade requires at least one gate")
+            if on_unsupported_logprobs == "sidecar" and sidecar_backend is None:
+                raise ConfigurationError(
+                    "sidecar_backend is required when on_unsupported_logprobs='sidecar'"
+                )
+            l1_kw: dict[str, Any] = {
+                "backend": backend,
+                "model": model,
+                "distillation_bundle": distillation_bundle,
+                "context": context,
+                "query": query,
+                "on_unsupported_logprobs": on_unsupported_logprobs,
+                "sidecar_backend": sidecar_backend,
+                "sidecar_model": sidecar_model,
+            }
+            for k in _L1_SHORTHAND_KEYS:
+                if k in kwargs:
+                    l1_kw[k] = kwargs.pop(k)
+            l2_kw: dict[str, Any] = {
+                "backend": judge_backend,
+                "model": judge_model,
+                "context": context,
+                "query": query,
+            }
+            for k in _L2_SHORTHAND_KEYS:
+                if k in kwargs:
+                    l2_kw[k] = kwargs.pop(k)
+            if kwargs:
+                unknown = ", ".join(sorted(kwargs))
+                raise ConfigurationError(f"Unrecognized keyword argument(s) for Cascade: {unknown}")
+
+            from logitgate.gates.judge_gate import JudgeGate
+            from logitgate.gates.logit_gate import LogitGate
+
+            l1 = LogitGate(rubric=rubric, **l1_kw)
+            try:
+                l2 = JudgeGate(rubric=rubric, **l2_kw)
+            except BaseException:
+                l1.close()
+                raise
+            resolved_gates = [l1, l2]
+            owns_gates = True
+            resolved_sidecar = l1.sidecar_backend
+            eff_sidecar_model = l1.sidecar_model
 
         if not resolved_gates:
             raise ConfigurationError("Cascade requires at least one gate")
         if any(not isinstance(g, BaseGate) for g in resolved_gates):
             raise ConfigurationError("Cascade gates must all inherit from BaseGate")
-        if not isinstance(fuse_logits, bool):
-            raise ConfigurationError(f"fuse_logits must be a bool, got {type(fuse_logits).__name__}")
-        if isinstance(prior_weight, bool):
-            raise ConfigurationError(f"prior_weight must be between 0.0 and 1.0, got {prior_weight!r}")
-        try:
-            pw = float(prior_weight)
-        except (TypeError, ValueError) as e:
-            raise ConfigurationError(f"prior_weight must be a float between 0.0 and 1.0, got {prior_weight!r}") from e
-        if not math.isfinite(pw) or not (0.0 <= pw <= 1.0):
-            raise ConfigurationError(f"prior_weight must be between 0.0 and 1.0, got {prior_weight!r}")
-        resolved_sink = resolve_telemetry_sink(telemetry_sink)
+
         owns_sink = isinstance(telemetry_sink, str) or hasattr(telemetry_sink, "__fspath__")
-        owns_sidecar = False
-        resolved_sidecar: LogitBackend | None = None
-        if sidecar_backend is not None:
-            owns_sidecar = not isinstance(sidecar_backend, LogitBackend)
-            resolved_sidecar = _call_resolve_logit_backend(sidecar_backend, model=sidecar_model)
+        owns_cache = isinstance(cache, (str, Path)) or hasattr(cache, "__fspath__")
+        resolved_sink: Any = None
+        resolved_cache: Any = None
         try:
+            resolved_sink = resolve_telemetry_sink(telemetry_sink)
             resolved_cache = resolve_verdict_cache(cache)
         except BaseException:
+            if owns_cache and resolved_cache not in (None, False):
+                _safe_close(resolved_cache)
             if owns_sink and resolved_sink not in (None, False):
-                resolved_sink.close()  # type: ignore[union-attr]
-            if owns_sidecar and resolved_sidecar is not None:
-                resolved_sidecar.close()
+                _safe_close(resolved_sink)
+            if owns_gates:
+                for g in resolved_gates:
+                    _safe_close(g)
             raise
+
         self.gates = resolved_gates
         self.name = name
         self.fuse_logits = fuse_logits
         self.prior_weight = pw
         self.telemetry_sink = resolved_sink
         self.cache = resolved_cache
-        self.save_failures = save_failures
+        self.save_on_fail = effective_save_on_fail
         self.context = context
         self.query = query
-        self.on_unsupported_logprobs = on_unsupported_logprobs
+        self.on_unsupported_logprobs: UnsupportedLogprobsPolicy = on_unsupported_logprobs
         self.sidecar_backend = resolved_sidecar
-        self.sidecar_model = sidecar_model
-        self._owns_sidecar_backend = owns_sidecar
-        self._owns_telemetry_sink = owns_sink
-        self._owns_cache = isinstance(cache, (str, Path)) or hasattr(cache, "__fspath__")
+        self.sidecar_model = eff_sidecar_model
+        self._owns_sidecar_backend = False
+        self._owns_sink = owns_sink
+        self._owns_cache = owns_cache
         self._owns_gates = owns_gates
-        self._closed = False
         self._replay_extra_backends: list[Any] = []
         self.rubric = rubric or next(
             (
@@ -324,191 +383,91 @@ class Cascade(BaseGate):
             None,
         )
 
+    def evaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
+        """Evaluates the candidate artifact synchronously through the gate cascade."""
+        from logitgate.cache import _resolve_active_cache, lookup_cached_verdict
+
+        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
+        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
+        _validate_rag_context_and_query(eff_context, eff_query)
+        call_kwargs = {**kwargs, "context": eff_context, "query": eff_query}
+
+        eff_cache = self._effective_cache()
+        active_cache, owns_temp = _resolve_active_cache(eff_cache, call_kwargs)
+        if active_cache is not None:
+            if owns_temp:
+                active_cache.close()
+            if not _has_active_cascade_audit(self.gates):
+                self._ensure_children_calibrated_sync()
+                hit = lookup_cached_verdict(
+                    self, candidate, gate_cache=eff_cache, call_kwargs=call_kwargs
+                )
+                if hit is not None:
+                    return self._finalize_cache_hit(hit, candidate, call_kwargs)
+
+        pipeline = self._pipeline(candidate, call_kwargs)
+        try:
+            request = next(pipeline)
+        except StopIteration as done:  # pragma: no cover - the first gate always runs
+            return cast(Verdict, done.value)
+        while True:
+            gate, current_candidate, gate_kwargs = request
+            # Evaluate outside the try so a StopIteration leaking from a gate is never
+            # mistaken for pipeline completion.
+            verdict = gate.evaluate(current_candidate, **gate_kwargs)
+            try:
+                request = pipeline.send(verdict)
+            except StopIteration as done:
+                return cast(Verdict, done.value)
+
+    async def aevaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
+        """Evaluates the candidate artifact asynchronously through the gate cascade."""
+        from logitgate.cache import _resolve_active_cache, lookup_cached_verdict
+
+        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
+        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
+        _validate_rag_context_and_query(eff_context, eff_query)
+        call_kwargs = {**kwargs, "context": eff_context, "query": eff_query}
+
+        eff_cache = self._effective_cache()
+        active_cache, owns_temp = _resolve_active_cache(eff_cache, call_kwargs)
+        if active_cache is not None:
+            if owns_temp:
+                active_cache.close()
+            if not _has_active_cascade_audit(self.gates):
+                await self._aensure_children_calibrated_async()
+                hit = lookup_cached_verdict(
+                    self, candidate, gate_cache=eff_cache, call_kwargs=call_kwargs
+                )
+                if hit is not None:
+                    return self._finalize_cache_hit(hit, candidate, call_kwargs)
+
+        pipeline = self._pipeline(candidate, call_kwargs)
+        try:
+            request = next(pipeline)
+        except StopIteration as done:  # pragma: no cover - the first gate always runs
+            return cast(Verdict, done.value)
+        while True:
+            gate, current_candidate, gate_kwargs = request
+            verdict = await gate.aevaluate(current_candidate, **gate_kwargs)
+            try:
+                request = pipeline.send(verdict)
+            except StopIteration as done:
+                return cast(Verdict, done.value)
+
     def close(self) -> None:
-        """Closes owned resources including telemetry sink, cache, and child gates."""
-        if self._closed:
-            return
-        self._closed = True
-        if (
-            self._owns_cache
-            and self.cache is not None
-            and not isinstance(self.cache, bool)
-            and hasattr(self.cache, "close")
-            and callable(self.cache.close)
-        ):
-            self.cache.close()
-        if (
-            self._owns_telemetry_sink
-            and self.telemetry_sink is not None
-            and not isinstance(self.telemetry_sink, bool)
-            and hasattr(self.telemetry_sink, "close")
-            and callable(self.telemetry_sink.close)
-        ):
-            self.telemetry_sink.close()
-        for g in self.gates:
-            if hasattr(g, "close") and callable(g.close):
-                g.close()
-        for b in getattr(self, "_replay_extra_backends", ()):
-            if hasattr(b, "close") and callable(b.close):
-                b.close()
-        if getattr(self, "_owns_sidecar_backend", False):
-            sb = getattr(self, "sidecar_backend", None)
-            if sb is not None and hasattr(sb, "close") and callable(sb.close):
-                sb.close()
+        """Closes owned resources including telemetry sink, cache, and owned child gates."""
+        super().close()
+        for backend in self._replay_extra_backends:
+            _safe_close(backend)
+        self._replay_extra_backends.clear()
 
     async def aclose(self) -> None:
-        """Asynchronously closes owned resources including telemetry sink, cache, and child gates."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._owns_cache and self.cache is not None and not isinstance(self.cache, bool):
-            if hasattr(self.cache, "aclose") and callable(self.cache.aclose):
-                await self.cache.aclose()
-            elif hasattr(self.cache, "close") and callable(self.cache.close):
-                self.cache.close()
-        if self._owns_telemetry_sink and self.telemetry_sink is not None and not isinstance(self.telemetry_sink, bool):
-            if hasattr(self.telemetry_sink, "aclose") and callable(self.telemetry_sink.aclose):
-                await self.telemetry_sink.aclose()
-            elif hasattr(self.telemetry_sink, "close") and callable(self.telemetry_sink.close):
-                self.telemetry_sink.close()
-        for g in self.gates:
-            if hasattr(g, "aclose") and callable(g.aclose):
-                await g.aclose()
-            elif hasattr(g, "close") and callable(g.close):
-                g.close()
-        for b in getattr(self, "_replay_extra_backends", ()):
-            if hasattr(b, "aclose") and callable(b.aclose):
-                await b.aclose()
-            elif hasattr(b, "close") and callable(b.close):
-                b.close()
-        if getattr(self, "_owns_sidecar_backend", False):
-            sb = getattr(self, "sidecar_backend", None)
-            if sb is not None:
-                if hasattr(sb, "aclose") and callable(sb.aclose):
-                    await sb.aclose()
-                elif hasattr(sb, "close") and callable(sb.close):
-                    sb.close()
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: object,
-    ) -> None:
-        self.close()
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: object,
-    ) -> None:
-        await self.aclose()
-
-    def evaluate_batch(
-        self,
-        candidates: Sequence[Any],
-        *,
-        on_error: Literal["raise", "abstain", "fail"] = "raise",
-        **kwargs: Any,
-    ) -> list[Verdict]:
-        if on_error not in ("raise", "abstain", "fail"):
-            raise ConfigurationError(f"Invalid on_error={on_error!r}: must be 'raise', 'abstain', or 'fail'")
-        results: list[Verdict] = []
-        for c in candidates:
-            try:
-                results.append(self.evaluate(c, **kwargs))
-            except BaseException as exc:
-                if isinstance(exc, Exception) and on_error in ("abstain", "fail"):
-                    status = (
-                        getattr(DecisionStatus, "ABSTAINED", DecisionStatus.AMBIGUOUS)
-                        if on_error == "abstain"
-                        else DecisionStatus.FAILED
-                    )
-                    reason_str = f"{type(exc).__name__}: {exc}"
-                    trace = LayerTrace(
-                        layer_name="Cascade",
-                        status=status,
-                        latency_ms=0.0,
-                        diagnostic_report=reason_str,
-                        metadata={"abstained_reason": reason_str, "error": reason_str},
-                    )
-                    v = Verdict(
-                        passed=False,
-                        status=status,
-                        triggered_layer="Cascade",
-                        total_latency_ms=0.0,
-                        reason=reason_str,
-                        traces=[trace],
-                    )
-                    object.__setattr__(v, "abstained_reason", reason_str)
-                    results.append(v)
-                else:
-                    raise
-        return results
-
-    async def aevaluate_batch(
-        self,
-        candidates: Sequence[Any],
-        *,
-        max_concurrency: int | None = None,
-        on_error: Literal["raise", "abstain", "fail"] = "raise",
-        **kwargs: Any,
-    ) -> list[Verdict]:
-        import asyncio
-
-        if on_error not in ("raise", "abstain", "fail"):
-            raise ConfigurationError(f"Invalid on_error={on_error!r}: must be 'raise', 'abstain', or 'fail'")
-        if max_concurrency is not None and (
-            isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency < 1
-        ):
-            raise ConfigurationError(f"max_concurrency must be an integer >= 1, got {max_concurrency!r}")
-
-        sem = asyncio.Semaphore(max_concurrency) if max_concurrency is not None else None
-
-        async def _eval_one(c: Any) -> Verdict:
-            async def _run() -> Verdict:
-                return await self.aevaluate(c, **kwargs)
-
-            try:
-                if sem is not None:
-                    async with sem:
-                        return await _run()
-                return await _run()
-            except BaseException as exc:
-                if isinstance(exc, Exception) and on_error in ("abstain", "fail"):
-                    status = (
-                        getattr(DecisionStatus, "ABSTAINED", DecisionStatus.AMBIGUOUS)
-                        if on_error == "abstain"
-                        else DecisionStatus.FAILED
-                    )
-                    reason_str = f"{type(exc).__name__}: {exc}"
-                    trace = LayerTrace(
-                        layer_name="Cascade",
-                        status=status,
-                        latency_ms=0.0,
-                        diagnostic_report=reason_str,
-                        metadata={"abstained_reason": reason_str, "error": reason_str},
-                    )
-                    v = Verdict(
-                        passed=False,
-                        status=status,
-                        triggered_layer="Cascade",
-                        total_latency_ms=0.0,
-                        reason=reason_str,
-                        traces=[trace],
-                    )
-                    object.__setattr__(v, "abstained_reason", reason_str)
-                    return v
-                raise
-
-        return list(await asyncio.gather(*[_eval_one(c) for c in candidates]))
+        """Asynchronously closes owned resources including telemetry sink, cache, and owned child gates."""
+        await super().aclose()
+        for backend in self._replay_extra_backends:
+            await _safe_aclose(backend)
+        self._replay_extra_backends.clear()
 
     def replay_config(self) -> dict[str, Any]:
         layers = [cfg for g in self.gates if (cfg := g.replay_config()) is not None]
@@ -528,6 +487,14 @@ class Cascade(BaseGate):
         if self.sidecar_model is not None:
             config["sidecar_model"] = self.sidecar_model
         return config
+
+    def __repr__(self) -> str:
+        pipeline_repr = " >> ".join(repr(g) for g in self.gates)
+        return f"Cascade([{pipeline_repr}])"
+
+    # ------------------------------------------------------------------
+    # Internal pipeline, fusion, and finalization helpers
+    # ------------------------------------------------------------------
 
     def _effective_cache(self) -> Any:
         if self.cache is not None:
@@ -570,9 +537,16 @@ class Cascade(BaseGate):
             return False
         return None
 
-    def __repr__(self) -> str:
-        pipeline_repr = " >> ".join(repr(g) for g in self.gates)
-        return f"Cascade([{pipeline_repr}])"
+    def _default_rubric(self) -> str | None:
+        return next(
+            (
+                r
+                for g in self.gates
+                if isinstance(r := (getattr(g, "rubric", None) or getattr(g, "question", None)), str)
+                and r
+            ),
+            None,
+        )
 
     def _ensure_children_calibrated_sync(self) -> None:
         for g in self.gates:
@@ -592,20 +566,244 @@ class Cascade(BaseGate):
             if inner is not None and callable(getattr(inner, "_aensure_calibrated", None)):
                 await inner._aensure_calibrated()
 
+    def _apply_logit_fusion(
+        self,
+        upstream: Verdict | None,
+        verdict: Verdict,
+        traces: list[LayerTrace],
+    ) -> tuple[bool, DecisionStatus, float | None, float | None, float | None, float | None]:
+        """Applies Tier-1/Tier-2 log-odds fusion when enabled and updates the latest trace."""
+        if not self.fuse_logits:
+            effective_prob = (
+                verdict.probability
+                if verdict.probability is not None
+                else (upstream.probability if upstream is not None else None)
+            )
+            return verdict.passed, verdict.status, effective_prob, None, None, None
+
+        passed, status, effective_prob, fused_lo = fuse_escalated_verdict(
+            upstream,
+            verdict,
+            prior_weight=self.prior_weight,
+        )
+        tr1_prior_lo: float | None = None
+        judge_lo_orig: float | None = None
+        if fused_lo is not None and traces and upstream is not None and upstream.traces:
+            tr1 = _select_upstream_logit_trace(upstream)
+            tr1_prior_lo = tr1.log_odds_pass if tr1 is not None else upstream.traces[-1].log_odds_pass
+            last_tr = traces[-1]
+            judge_lo_orig = last_tr.log_odds_pass
+            fused_entropy = (
+                round(compute_shannon_entropy(effective_prob), 4)
+                if effective_prob is not None
+                else last_tr.shannon_entropy
+            )
+            traces[-1] = last_tr.model_copy(
+                update={
+                    "status": status,
+                    "calibrated_prob": effective_prob,
+                    "log_odds_pass": fused_lo,
+                    "shannon_entropy": fused_entropy,
+                    "metadata": {
+                        **last_tr.metadata,
+                        "judge_log_odds": judge_lo_orig,
+                        "fused_log_odds": fused_lo,
+                        "prior_log_odds": tr1_prior_lo,
+                        "prior_weight": self.prior_weight,
+                    },
+                }
+            )
+        return passed, status, effective_prob, fused_lo, tr1_prior_lo, judge_lo_orig
+
+    def _resolve_generative_outcome(
+        self,
+        gate: BaseGate,
+        policy: EscalationPolicy,
+        upstream: Verdict | None,
+        upstream_aci: Any,
+        *,
+        is_cascade_audit: bool,
+        shadow_audited: bool,
+        verdict: Verdict,
+        traces: list[LayerTrace],
+    ) -> dict[str, Any]:
+        """Computes the merged Verdict fields after a Tier-2 generative gate executes."""
+        passed, status = verdict.passed, verdict.status
+        overrode_judge_pass = False
+        aci_allows_override = bool(
+            is_cascade_audit and getattr(upstream_aci, "override_on_audit", False)
+        )
+        fused_lo: float | None = None
+        tr1_prior_lo: float | None = None
+        judge_lo_orig: float | None = None
+
+        if shadow_audited and not aci_allows_override and upstream is not None:
+            passed, status = upstream.passed, upstream.status
+            effective_prob = upstream.probability
+        else:
+            can_override = (
+                getattr(gate, "can_override_fail", False)
+                or policy == "adjudicate"
+                or aci_allows_override
+            )
+            locked_upstream_fail = (
+                upstream is not None
+                and upstream.status == DecisionStatus.FAILED
+                and policy == "on_ambiguous_or_fail"
+                and not can_override
+            )
+            if locked_upstream_fail:
+                if verdict.passed:
+                    overrode_judge_pass = True
+                passed, status = False, DecisionStatus.FAILED
+                effective_prob = (
+                    upstream.probability
+                    if (upstream is not None and upstream.probability is not None)
+                    else verdict.probability
+                )
+            else:
+                (
+                    passed,
+                    status,
+                    effective_prob,
+                    fused_lo,
+                    tr1_prior_lo,
+                    judge_lo_orig,
+                ) = self._apply_logit_fusion(upstream, verdict, traces)
+
+        fused_score = (
+            (upstream.score if (upstream is not None and upstream.score is not None) else 0.0)
+            if overrode_judge_pass
+            else (
+                upstream.score
+                if (upstream is not None and upstream.score is not None)
+                else (
+                    (effective_prob if effective_prob is not None else (1.0 if passed else 0.0))
+                    if (fused_lo is not None and passed != verdict.passed)
+                    else verdict.score
+                )
+            )
+        )
+        fused_reason = verdict.reason
+        if fused_lo is not None and passed != verdict.passed:
+            prior_desc = f"{tr1_prior_lo:+.2f}" if tr1_prior_lo is not None else "n/a"
+            judge_desc = f"{judge_lo_orig:+.2f}" if judge_lo_orig is not None else "n/a"
+            fused_reason = (
+                f"Fused Tier-1 prior (z1={prior_desc}) with split Tier-2 critique "
+                f"(z2={judge_desc}, z_fused={fused_lo:+.2f}): {verdict.reason}"
+            )
+        return _verdict_fields(
+            verdict,
+            passed=passed,
+            status=status,
+            probability=effective_prob,
+            score=fused_score,
+            reason=fused_reason,
+            choice=(
+                verdict.choice
+                if verdict.choice is not None
+                else (upstream.choice if upstream is not None else None)
+            ),
+            choice_probabilities=(
+                verdict.choice_probabilities
+                if verdict.choice_probabilities is not None
+                else (upstream.choice_probabilities if upstream is not None else None)
+            ),
+            triggered_layer=gate.name,
+        )
+
+    def _build_final_verdict(
+        self,
+        fields: dict[str, Any],
+        *,
+        orig_candidate: Any,
+        candidate: Any,
+        t0: float,
+        tokens: int,
+        traces: list[LayerTrace],
+        eff_cache: Any,
+        rubric: str | None,
+        replay_cfg: dict[str, Any] | None,
+        kwargs: dict[str, Any],
+        primary_model: str | None,
+        primary_backend: Any,
+        fast_pathed: bool,
+        escalated: bool,
+        teacher_model: str | None,
+        raw_teacher_passed: bool | None,
+    ) -> Verdict:
+        """Assembles the final Verdict, writes cache/telemetry via BaseGate, and persists failures."""
+        verdict = Verdict(
+            **fields,
+            total_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            total_tokens_generated=tokens,
+            traces=traces,
+        )
+        has_norm = candidate is not orig_candidate
+        caller_norm_box = kwargs.get("_normalized_out")
+        if has_norm and isinstance(caller_norm_box, list):
+            caller_norm_box.append(candidate)
+
+        eff_rubric = rubric or self._default_rubric()
+        eff_sink = self._effective_telemetry_sink()
+        should_store_cache = not _has_active_cascade_audit(self.gates)
+        same_cache = eff_cache is self.cache
+        same_sink = eff_sink is self.telemetry_sink
+
+        verdict = self._finalize_verdict(
+            verdict,
+            orig_candidate,
+            call_kwargs=kwargs,
+            rubric_text=eff_rubric,
+            cache_hit=False,
+            has_normalized=has_norm,
+            normalized_artifact=candidate if has_norm else None,
+            store_in_cache=should_store_cache and same_cache,
+            emit_telemetry=same_sink,
+            save_snapshot=False,
+            fast_pathed=fast_pathed and not escalated,
+            escalated=escalated,
+            teacher_model=teacher_model,
+            teacher_passed=raw_teacher_passed,
+            model_override=primary_model,
+            backend_override=primary_backend,
+        )
+        if should_store_cache and not same_cache:
+            from logitgate.cache import store_cached_verdict
+
+            store_cached_verdict(
+                self,
+                orig_candidate,
+                verdict,
+                gate_cache=eff_cache,
+                call_kwargs=kwargs,
+                has_normalized=has_norm,
+                normalized_artifact=candidate if has_norm else None,
+            )
+        if not same_sink:
+            from logitgate.telemetry.sinks import emit_verdict_telemetry
+
+            verdict = emit_verdict_telemetry(
+                verdict,
+                candidate=orig_candidate,
+                gate_name=self.name,
+                gate_type="Cascade",
+                rubric=eff_rubric,
+                model=primary_model,
+                backend=primary_backend,
+                gate_sink=eff_sink,
+                call_kwargs=kwargs,
+                fast_pathed=fast_pathed and not escalated,
+                escalated=escalated,
+                teacher_model=teacher_model,
+                teacher_passed=raw_teacher_passed,
+            )
+        return self._persist_failure(verdict, orig_candidate, rubric, kwargs, replay_cfg=replay_cfg)
+
     def _finalize_cache_hit(
         self, hit: Verdict, orig_candidate: Any, kwargs: dict[str, Any]
     ) -> Verdict:
-        from logitgate.telemetry.sinks import emit_verdict_telemetry
-
-        eff_rubric = next(
-            (
-                r
-                for g in self.gates
-                if isinstance(r := (getattr(g, "rubric", None) or getattr(g, "question", None)), str)
-                and r
-            ),
-            None,
-        )
+        eff_rubric = self._default_rubric()
         primary_backend: Any = None
         primary_model: str | None = None
         for g in self.gates:
@@ -614,95 +812,42 @@ class Cascade(BaseGate):
                 primary_backend = g_backend
                 primary_model = getattr(g, "model", None)
                 break
-        raw_tags = kwargs.get("telemetry_tags")
-        merged_tags = dict(raw_tags) if isinstance(raw_tags, dict) else {}
-        merged_tags["cache_hit"] = True
-        hit_kwargs = {**kwargs, "telemetry_tags": merged_tags}
-        emit_verdict_telemetry(
-            hit,
-            candidate=orig_candidate,
-            gate_name=self.name,
-            gate_type="Cascade",
-            rubric=eff_rubric,
-            model=primary_model,
-            backend=primary_backend,
-            gate_sink=self._effective_telemetry_sink(),
-            call_kwargs=hit_kwargs,
-        )
+        eff_sink = self._effective_telemetry_sink()
+        if eff_sink is self.telemetry_sink:
+            hit = self._finalize_verdict(
+                hit,
+                orig_candidate,
+                call_kwargs=kwargs,
+                rubric_text=eff_rubric,
+                cache_hit=True,
+                store_in_cache=False,
+                emit_telemetry=True,
+                save_snapshot=False,
+                model_override=primary_model,
+                backend_override=primary_backend,
+            )
+        else:
+            from logitgate.telemetry.sinks import emit_verdict_telemetry
+
+            raw_tags = kwargs.get("telemetry_tags")
+            merged_tags = dict(raw_tags) if isinstance(raw_tags, Mapping) else {}
+            merged_tags["cache_hit"] = "true"
+            hit_kwargs = {**kwargs, "telemetry_tags": merged_tags}
+            hit = emit_verdict_telemetry(
+                hit,
+                candidate=orig_candidate,
+                gate_name=self.name,
+                gate_type="Cascade",
+                rubric=eff_rubric,
+                model=primary_model,
+                backend=primary_backend,
+                gate_sink=eff_sink,
+                call_kwargs=hit_kwargs,
+            )
         return self._persist_failure(hit, orig_candidate, eff_rubric, kwargs)
 
-    def evaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
-        from logitgate.cache import _resolve_active_cache, lookup_cached_verdict
-
-        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
-        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
-        _validate_rag_context_and_query(eff_context, eff_query)
-        call_kwargs = {**kwargs, "context": eff_context, "query": eff_query}
-
-        eff_cache = self._effective_cache()
-        active_cache, owns_temp = _resolve_active_cache(eff_cache, call_kwargs)
-        if active_cache is not None:
-            if owns_temp:
-                active_cache.close()
-            if not _has_active_cascade_audit(self.gates):
-                self._ensure_children_calibrated_sync()
-                hit = lookup_cached_verdict(
-                    self, candidate, gate_cache=eff_cache, call_kwargs=call_kwargs
-                )
-                if hit is not None:
-                    return self._finalize_cache_hit(hit, candidate, call_kwargs)
-
-        pipeline = self._pipeline(candidate, call_kwargs)
-        try:
-            request = next(pipeline)
-        except StopIteration as done:  # pragma: no cover - the first gate always runs
-            return cast(Verdict, done.value)
-        while True:
-            gate, current_candidate, gate_kwargs = request
-            # Evaluate outside the try so a StopIteration leaking from a gate is never
-            # mistaken for pipeline completion.
-            verdict = gate.evaluate(current_candidate, **gate_kwargs)
-            try:
-                request = pipeline.send(verdict)
-            except StopIteration as done:
-                return cast(Verdict, done.value)
-
-    async def aevaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
-        from logitgate.cache import _resolve_active_cache, lookup_cached_verdict
-
-        eff_context = kwargs.get("context", self.context) if "context" in kwargs else self.context
-        eff_query = kwargs.get("query", self.query) if "query" in kwargs else self.query
-        _validate_rag_context_and_query(eff_context, eff_query)
-        call_kwargs = {**kwargs, "context": eff_context, "query": eff_query}
-
-        eff_cache = self._effective_cache()
-        active_cache, owns_temp = _resolve_active_cache(eff_cache, call_kwargs)
-        if active_cache is not None:
-            if owns_temp:
-                active_cache.close()
-            if not _has_active_cascade_audit(self.gates):
-                await self._aensure_children_calibrated_async()
-                hit = lookup_cached_verdict(
-                    self, candidate, gate_cache=eff_cache, call_kwargs=call_kwargs
-                )
-                if hit is not None:
-                    return self._finalize_cache_hit(hit, candidate, call_kwargs)
-
-        pipeline = self._pipeline(candidate, call_kwargs)
-        try:
-            request = next(pipeline)
-        except StopIteration as done:  # pragma: no cover - the first gate always runs
-            return cast(Verdict, done.value)
-        while True:
-            gate, current_candidate, gate_kwargs = request
-            verdict = await gate.aevaluate(current_candidate, **gate_kwargs)
-            try:
-                request = pipeline.send(verdict)
-            except StopIteration as done:
-                return cast(Verdict, done.value)
-
     def _pipeline(self, candidate: Any, kwargs: dict[str, Any]) -> _Pipeline:
-        from logitgate.cache import _resolve_active_cache, store_cached_verdict
+        from logitgate.cache import _resolve_active_cache
 
         t0 = time.perf_counter()
         orig_candidate = candidate
@@ -729,53 +874,24 @@ class Cascade(BaseGate):
         raw_teacher_passed: bool | None = None
 
         def conclude(fields: dict[str, Any]) -> Verdict:
-            verdict = Verdict(
-                **fields,
-                total_latency_ms=(time.perf_counter() - t0) * 1000.0,
-                total_tokens_generated=tokens,
+            return self._build_final_verdict(
+                fields,
+                orig_candidate=orig_candidate,
+                candidate=candidate,
+                t0=t0,
+                tokens=tokens,
                 traces=traces,
-            )
-            has_norm = candidate is not orig_candidate
-            caller_norm_box = kwargs.get("_normalized_out")
-            if has_norm and isinstance(caller_norm_box, list):
-                caller_norm_box.append(candidate)
-            if not _has_active_cascade_audit(self.gates):
-                store_cached_verdict(
-                    self,
-                    orig_candidate,
-                    verdict,
-                    gate_cache=eff_cache,
-                    call_kwargs=kwargs,
-                    has_normalized=has_norm,
-                    normalized_artifact=candidate if has_norm else None,
-                )
-            from logitgate.telemetry.sinks import emit_verdict_telemetry
-
-            eff_rubric = rubric or next(
-                (
-                    r
-                    for g in self.gates
-                    if isinstance(r := (getattr(g, "rubric", None) or getattr(g, "question", None)), str)
-                    and r
-                ),
-                None,
-            )
-            emit_verdict_telemetry(
-                verdict,
-                candidate=orig_candidate,
-                gate_name=self.name,
-                gate_type="Cascade",
-                rubric=eff_rubric,
-                model=primary_model,
-                backend=primary_backend,
-                gate_sink=self._effective_telemetry_sink(),
-                call_kwargs=kwargs,
-                fast_pathed=fast_pathed and not escalated,
+                eff_cache=eff_cache,
+                rubric=rubric,
+                replay_cfg=replay_cfg,
+                kwargs=kwargs,
+                primary_model=primary_model,
+                primary_backend=primary_backend,
+                fast_pathed=fast_pathed,
                 escalated=escalated,
                 teacher_model=teacher_model,
-                teacher_passed=raw_teacher_passed,
+                raw_teacher_passed=raw_teacher_passed,
             )
-            return self._persist_failure(verdict, orig_candidate, rubric, kwargs, replay_cfg=replay_cfg)
 
         for i, gate in enumerate(self.gates):
             if gate.layer_tier >= TIER_GENERATIVE:
@@ -821,14 +937,16 @@ class Cascade(BaseGate):
                                 f"({gate.name} skipped): {upstream.reason}",
                             )
                             continue
-                        return conclude(_verdict_fields(
-                            upstream,
-                            passed=False,
-                            status=DecisionStatus.FAILED,
-                            triggered_layer=upstream_gate.name,
-                            reason=f"Decisive failure at {upstream_gate.name} ({gate.name} skipped, "
-                            f"escalation_policy='{policy}'): {upstream.reason}",
-                        ))
+                        return conclude(
+                            _verdict_fields(
+                                upstream,
+                                passed=False,
+                                status=DecisionStatus.FAILED,
+                                triggered_layer=upstream_gate.name,
+                                reason=f"Decisive failure at {upstream_gate.name} ({gate.name} skipped, "
+                                f"escalation_policy='{policy}'): {upstream.reason}",
+                            )
+                        )
 
                 gen_step_kwargs = {
                     **gate_kwargs,
@@ -866,119 +984,17 @@ class Cascade(BaseGate):
                     traces[-1] = traces[-1].model_copy(update={"metadata": last_meta})
                 tokens += verdict.total_tokens_generated
 
-                passed, status = verdict.passed, verdict.status
-                overrode_judge_pass = False
-                aci_allows_override = bool(
-                    is_cascade_audit and getattr(upstream_aci, "override_on_audit", False)
+                fields = self._resolve_generative_outcome(
+                    gate,
+                    policy,
+                    upstream,
+                    upstream_aci,
+                    is_cascade_audit=is_cascade_audit,
+                    shadow_audited=shadow_audited,
+                    verdict=verdict,
+                    traces=traces,
                 )
-                if shadow_audited and not aci_allows_override and upstream is not None:
-                    passed, status = upstream.passed, upstream.status
-                    effective_prob = upstream.probability
-                    fused_lo: float | None = None
-                    tr1_prior_lo: float | None = None
-                    judge_lo_orig: float | None = None
-                else:
-                    can_override = (
-                        getattr(gate, "can_override_fail", False)
-                        or policy == "adjudicate"
-                        or aci_allows_override
-                    )
-                    locked_upstream_fail = (
-                        upstream is not None
-                        and upstream.status == DecisionStatus.FAILED
-                        and policy == "on_ambiguous_or_fail"
-                        and not can_override
-                    )
-                    fused_lo = None
-                    tr1_prior_lo = None
-                    judge_lo_orig = None
-                    if locked_upstream_fail:
-                        if verdict.passed:
-                            overrode_judge_pass = True
-                        passed, status = False, DecisionStatus.FAILED
-                        effective_prob = (
-                            upstream.probability
-                            if (upstream is not None and upstream.probability is not None)
-                            else verdict.probability
-                        )
-                    elif self.fuse_logits:
-                        passed, status, effective_prob, fused_lo = fuse_escalated_verdict(
-                            upstream,
-                            verdict,
-                            prior_weight=self.prior_weight,
-                        )
-                        if fused_lo is not None and traces and upstream is not None and upstream.traces:
-                            tr1 = _select_upstream_logit_trace(upstream)
-                            tr1_prior_lo = tr1.log_odds_pass if tr1 is not None else upstream.traces[-1].log_odds_pass
-                            last_tr = traces[-1]
-                            judge_lo_orig = last_tr.log_odds_pass
-                            fused_entropy = (
-                                round(compute_shannon_entropy(effective_prob), 4)
-                                if effective_prob is not None
-                                else last_tr.shannon_entropy
-                            )
-                            traces[-1] = last_tr.model_copy(
-                                update={
-                                    "status": status,
-                                    "calibrated_prob": effective_prob,
-                                    "log_odds_pass": fused_lo,
-                                    "shannon_entropy": fused_entropy,
-                                    "metadata": {
-                                        **last_tr.metadata,
-                                        "judge_log_odds": judge_lo_orig,
-                                        "fused_log_odds": fused_lo,
-                                        "prior_log_odds": tr1_prior_lo,
-                                        "prior_weight": self.prior_weight,
-                                    },
-                                }
-                            )
-                    else:
-                        effective_prob = (
-                            verdict.probability
-                            if verdict.probability is not None
-                            else (upstream.probability if upstream is not None else None)
-                        )
-                fused_score = (
-                    (upstream.score if (upstream is not None and upstream.score is not None) else 0.0)
-                    if overrode_judge_pass
-                    else (
-                        upstream.score
-                        if (upstream is not None and upstream.score is not None)
-                        else (
-                            (effective_prob if effective_prob is not None else (1.0 if passed else 0.0))
-                            if (fused_lo is not None and passed != verdict.passed)
-                            else verdict.score
-                        )
-                    )
-                )
-                fused_reason = verdict.reason
-                if fused_lo is not None and passed != verdict.passed:
-                    prior_desc = f"{tr1_prior_lo:+.2f}" if tr1_prior_lo is not None else "n/a"
-                    judge_desc = f"{judge_lo_orig:+.2f}" if judge_lo_orig is not None else "n/a"
-                    fused_reason = (
-                        f"Fused Tier-1 prior (z1={prior_desc}) with split Tier-2 critique "
-                        f"(z2={judge_desc}, z_fused={fused_lo:+.2f}): {verdict.reason}"
-                    )
-                fields = _verdict_fields(
-                    verdict,
-                    passed=passed,
-                    status=status,
-                    probability=effective_prob,
-                    score=fused_score,
-                    reason=fused_reason,
-                    choice=(
-                        verdict.choice
-                        if verdict.choice is not None
-                        else (upstream.choice if upstream is not None else None)
-                    ),
-                    choice_probabilities=(
-                        verdict.choice_probabilities
-                        if verdict.choice_probabilities is not None
-                        else (upstream.choice_probabilities if upstream is not None else None)
-                    ),
-                    triggered_layer=gate.name,
-                )
-                if not passed:
+                if not fields["passed"]:
                     return conclude(fields)
                 outcome = fields
                 continue
@@ -1055,7 +1071,6 @@ class Cascade(BaseGate):
     ) -> Verdict:
         if verdict.passed:
             return verdict
-        from logitgate.backends.base import infer_backend_spec
 
         gate_config: dict[str, Any] = {"cascade_gates": [g.name for g in self.gates]}
         replay = replay_cfg or next((cfg for g in self.gates if (cfg := g.replay_config()) is not None), None)
@@ -1087,23 +1102,20 @@ class Cascade(BaseGate):
                     if jg_model:
                         gate_config["judge_model"] = jg_model
                 break
+
         effective_save = kwargs.get("save_on_fail")
+        if effective_save is None:
+            effective_save = self.save_on_fail
         if effective_save is None:
             for g in self.gates:
                 g_save = getattr(g, "save_on_fail", None)
                 if g_save is not None:
                     effective_save = g_save
                     break
-        if effective_save is None and getattr(self, "save_failures", None) is not None:
-            effective_save = self.save_failures
-        fallback_rubric = next(
-            (
-                r
-                for g in self.gates
-                if isinstance(r := (getattr(g, "rubric", None) or getattr(g, "question", None)), str) and r
-            ),
-            "Cascade evaluation",
-        )
+        if effective_save is None:
+            effective_save = get_default_save_on_fail()
+
+        fallback_rubric = self._default_rubric() or "Cascade evaluation"
         gate_type = None
         replayable_layers = [cfg for g in self.gates if (cfg := g.replay_config()) is not None]
         if len(replayable_layers) >= 2:

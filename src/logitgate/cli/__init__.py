@@ -10,6 +10,7 @@ from logitgate.cli.commands.common import (
     EXIT_BACKEND_ERROR,
     EXIT_FAILED,
     EXIT_OK,
+    cli_error,
 )
 from logitgate.cli.commands.distill_cmd import _cmd_distill
 from logitgate.cli.commands.eval_cmd import _cmd_eval
@@ -18,13 +19,12 @@ from logitgate.cli.commands.rank_cmd import _cmd_rank
 from logitgate.cli.commands.stream_cmd import _cmd_stream
 from logitgate.cli.commands.telemetry_cmd import _cmd_telemetry
 from logitgate.cli.parser import create_parser
-from logitgate.cli.style import (
+from logitgate.cli.style import (  # noqa: F401
     _bias_hint,
     _decisive_logit_trace,
     _entropy_hint,
     _fmt,
     _logit,
-    _sanitize_terminal_text,
     _Style,
     _use_color,
     render_snapshot_report,
@@ -62,11 +62,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         result: int = command(args)
     except BackendError as exc:
         # Backends already phrase these as "what went wrong + what to do"; a traceback adds nothing.
-        sys.stderr.write(f"error: {sanitize_terminal_text(str(exc))}\n")
-        return EXIT_BACKEND_ERROR
+        return cli_error(f"error: {exc}", exit_code=EXIT_BACKEND_ERROR)
     except (ConfigurationError, CalibrationError, LogitGateError) as exc:
-        sys.stderr.write(f"error: {sanitize_terminal_text(str(exc))}\n")
-        return EXIT_FAILED
+        return cli_error(f"error: {exc}", exit_code=EXIT_FAILED)
     return result
 
 
@@ -74,23 +72,6 @@ __all__ = [
     "EXIT_BACKEND_ERROR",
     "EXIT_FAILED",
     "EXIT_OK",
-    "_COMMANDS",
-    "_Style",
-    "_bias_hint",
-    "_cmd_benchmark",
-    "_cmd_calibrate",
-    "_cmd_distill",
-    "_cmd_eval",
-    "_cmd_explain",
-    "_cmd_rank",
-    "_cmd_stream",
-    "_cmd_telemetry",
-    "_decisive_logit_trace",
-    "_entropy_hint",
-    "_fmt",
-    "_logit",
-    "_sanitize_terminal_text",
-    "_use_color",
     "create_parser",
     "main",
     "render_snapshot_report",

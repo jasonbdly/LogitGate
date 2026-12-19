@@ -3,12 +3,91 @@ from __future__ import annotations
 import math
 import os
 import threading
+import warnings
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, overload
+
+from logitgate.exceptions import ConfigurationError, StubBackendWarning
 
 if TYPE_CHECKING:
     from logitgate.cache import VerdictCache
     from logitgate.telemetry.sinks import TelemetrySink
+
+_DEFAULT_PASS_THRESHOLD: float = 0.85
+_DEFAULT_FAIL_THRESHOLD: float = 0.20
+_DEFAULT_LOGIT_TEMPERATURE: float = 1.0
+
+
+class _Closeable(Protocol):
+    def close(self) -> None: ...
+
+
+_ResourceT = TypeVar("_ResourceT", bound=_Closeable)
+_NumT = TypeVar("_NumT", int, float)
+
+
+class _ManagedResourceSlot(Generic[_ResourceT]):
+    """Encapsulates the 3-source resource lifecycle: explicit value, owned-from-path, or env-var."""
+
+    def __init__(self, env_var: str) -> None:
+        self.env_var = env_var
+        self.value: _ResourceT | Literal[False] | None = None
+        self.owned: _ResourceT | None = None
+        self.env_path: str | None = None
+        self.env_instance: _ResourceT | None = None
+
+    def close_owned(self) -> None:
+        if self.owned is not None:
+            self.owned.close()
+            self.owned = None
+        if self.env_instance is not None:
+            self.env_instance.close()
+            self.env_instance = None
+        self.env_path = None
+
+    def reset(self) -> None:
+        self.close_owned()
+        self.value = None
+
+    def assign(
+        self,
+        resolved: _ResourceT | Literal[False] | None,
+        *,
+        owns_new: bool = False,
+    ) -> None:
+        if resolved is None:
+            if self.owned is not None:
+                self.owned.close()
+                self.owned = None
+            self.value = None
+            return
+        if self.owned is not None and self.owned is not resolved:
+            self.owned.close()
+            self.owned = None
+        self.value = resolved
+        if owns_new and resolved is not False:
+            self.owned = resolved
+
+    def get_or_create_env(self, factory: Callable[[str], _ResourceT]) -> _ResourceT | None:
+        if self.value is False:
+            return None
+        if self.value is not None:
+            return self.value
+        env_raw = os.environ.get(self.env_var)
+        if env_raw is None or not env_raw.strip():
+            return None
+        env_path = env_raw.strip()
+        if self.env_instance is not None and self.env_path == env_path:
+            return self.env_instance
+        if self.env_instance is not None:
+            self.env_instance.close()
+            self.env_instance = None
+            self.env_path = None
+        instance = factory(env_path)
+        self.env_path = env_path
+        self.env_instance = instance
+        return instance
 
 
 class _ConfigState:
@@ -20,38 +99,56 @@ class _ConfigState:
         self.logit_temperature: float | None = None
         self.auto_calibrate: bool | None = None
         self.num_ctx: int | None = None
-        self.save_failures: bool | None = None
+        self.save_on_fail: bool | None = None
         self.snapshot_dir: str | None = None
-        self.telemetry_sink: TelemetrySink | Literal[False] | None = None
-        self.owned_telemetry_sink: TelemetrySink | None = None
-        self.env_telemetry_path: str | None = None
-        self.env_telemetry_sink: TelemetrySink | None = None
-        self.cache: VerdictCache | Literal[False] | None = None
-        self.owned_cache: VerdictCache | None = None
-        self.env_cache_path: str | None = None
-        self.env_cache: VerdictCache | None = None
+        self.telemetry_slot: _ManagedResourceSlot[TelemetrySink] = _ManagedResourceSlot(
+            "LOGITGATE_TELEMETRY_PATH"
+        )
+        self.cache_slot: _ManagedResourceSlot[VerdictCache] = _ManagedResourceSlot(
+            "LOGITGATE_CACHE_PATH"
+        )
+
+    @property
+    def telemetry_sink(self) -> TelemetrySink | Literal[False] | None:
+        return self.telemetry_slot.value
+
+    @telemetry_sink.setter
+    def telemetry_sink(self, val: TelemetrySink | Literal[False] | None) -> None:
+        self.telemetry_slot.value = val
+
+    @property
+    def owned_telemetry_sink(self) -> TelemetrySink | None:
+        return self.telemetry_slot.owned
+
+    @owned_telemetry_sink.setter
+    def owned_telemetry_sink(self, val: TelemetrySink | None) -> None:
+        self.telemetry_slot.owned = val
+
+    @property
+    def cache(self) -> VerdictCache | Literal[False] | None:
+        return self.cache_slot.value
+
+    @cache.setter
+    def cache(self, val: VerdictCache | Literal[False] | None) -> None:
+        self.cache_slot.value = val
+
+    @property
+    def owned_cache(self) -> VerdictCache | None:
+        return self.cache_slot.owned
+
+    @owned_cache.setter
+    def owned_cache(self, val: VerdictCache | None) -> None:
+        self.cache_slot.owned = val
 
     def close_owned_telemetry(self) -> None:
-        if self.owned_telemetry_sink is not None:
-            self.owned_telemetry_sink.close()
-            self.owned_telemetry_sink = None
-        if self.env_telemetry_sink is not None:
-            self.env_telemetry_sink.close()
-            self.env_telemetry_sink = None
-        self.env_telemetry_path = None
+        self.telemetry_slot.close_owned()
 
     def close_owned_cache(self) -> None:
-        if self.owned_cache is not None:
-            self.owned_cache.close()
-            self.owned_cache = None
-        if self.env_cache is not None:
-            self.env_cache.close()
-            self.env_cache = None
-        self.env_cache_path = None
+        self.cache_slot.close_owned()
 
     def reset(self) -> None:
-        self.close_owned_telemetry()
-        self.close_owned_cache()
+        self.telemetry_slot.reset()
+        self.cache_slot.reset()
         self.backend = None
         self.model = None
         self.pass_threshold = None
@@ -59,10 +156,8 @@ class _ConfigState:
         self.logit_temperature = None
         self.auto_calibrate = None
         self.num_ctx = None
-        self.save_failures = None
+        self.save_on_fail = None
         self.snapshot_dir = None
-        self.telemetry_sink = None
-        self.cache = None
 
 
 _config_lock = threading.RLock()
@@ -70,8 +165,6 @@ _state = _ConfigState()
 
 
 def _validate_threshold(name: str, val: Any) -> float:
-    from logitgate.exceptions import ConfigurationError
-
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ConfigurationError(f"Invalid {name}={val!r}: must be a float in [0.0, 1.0]")
     vf = float(val)
@@ -81,8 +174,6 @@ def _validate_threshold(name: str, val: Any) -> float:
 
 
 def _validate_temperature(name: str, val: Any) -> float:
-    from logitgate.exceptions import ConfigurationError
-
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ConfigurationError(f"Invalid {name}={val!r}: must be a positive finite float")
     vf = float(val)
@@ -92,19 +183,59 @@ def _validate_temperature(name: str, val: Any) -> float:
 
 
 def _validate_num_ctx(name: str, val: Any) -> int:
-    from logitgate.exceptions import ConfigurationError
-
     if isinstance(val, bool) or not isinstance(val, int) or val < 1:
         raise ConfigurationError(f"Invalid {name}={val!r}: must be an integer >= 1")
     return val
 
 
 def _validate_bool(name: str, val: Any) -> bool:
-    from logitgate.exceptions import ConfigurationError
-
     if not isinstance(val, bool):
         raise ConfigurationError(f"Invalid {name}={val!r}: must be a boolean")
     return val
+
+
+@overload
+def _read_env_numeric(
+    state_getter: Callable[[], _NumT | None],
+    env_var: str,
+    default: _NumT,
+    parser: Callable[[str], _NumT],
+    validator: Callable[[str, Any], _NumT],
+    type_label: str,
+) -> _NumT: ...
+
+
+@overload
+def _read_env_numeric(
+    state_getter: Callable[[], _NumT | None],
+    env_var: str,
+    default: None,
+    parser: Callable[[str], _NumT],
+    validator: Callable[[str, Any], _NumT],
+    type_label: str,
+) -> _NumT | None: ...
+
+
+def _read_env_numeric(
+    state_getter: Callable[[], _NumT | None],
+    env_var: str,
+    default: _NumT | None,
+    parser: Callable[[str], _NumT],
+    validator: Callable[[str, Any], _NumT],
+    type_label: str,
+) -> _NumT | None:
+    with _config_lock:
+        configured = state_getter()
+        if configured is not None:
+            return configured
+        raw = os.environ.get(env_var)
+    if raw is None:
+        return default
+    try:
+        parsed = parser(raw)
+    except ValueError as err:
+        raise ConfigurationError(f"Invalid {env_var}={raw!r}: must be {type_label}") from err
+    return validator(env_var, parsed)
 
 
 class _DefaultsMeta(type):
@@ -134,19 +265,14 @@ class _DefaultsMeta(type):
 
     @property
     def pass_threshold(cls) -> float:
-        with _config_lock:
-            if _state.pass_threshold is not None:
-                return _state.pass_threshold
-            val = os.environ.get("LOGITGATE_PASS_THRESHOLD")
-        if val is None:
-            return 0.85
-        try:
-            vf = float(val)
-        except ValueError as err:
-            from logitgate.exceptions import ConfigurationError
-
-            raise ConfigurationError(f"Invalid LOGITGATE_PASS_THRESHOLD={val!r}: must be a float") from err
-        return _validate_threshold("LOGITGATE_PASS_THRESHOLD", vf)
+        return _read_env_numeric(
+            lambda: _state.pass_threshold,
+            "LOGITGATE_PASS_THRESHOLD",
+            _DEFAULT_PASS_THRESHOLD,
+            float,
+            _validate_threshold,
+            "a float",
+        )
 
     @pass_threshold.setter
     def pass_threshold(cls, val: float | None) -> None:
@@ -156,19 +282,14 @@ class _DefaultsMeta(type):
 
     @property
     def fail_threshold(cls) -> float:
-        with _config_lock:
-            if _state.fail_threshold is not None:
-                return _state.fail_threshold
-            val = os.environ.get("LOGITGATE_FAIL_THRESHOLD")
-        if val is None:
-            return 0.20
-        try:
-            vf = float(val)
-        except ValueError as err:
-            from logitgate.exceptions import ConfigurationError
-
-            raise ConfigurationError(f"Invalid LOGITGATE_FAIL_THRESHOLD={val!r}: must be a float") from err
-        return _validate_threshold("LOGITGATE_FAIL_THRESHOLD", vf)
+        return _read_env_numeric(
+            lambda: _state.fail_threshold,
+            "LOGITGATE_FAIL_THRESHOLD",
+            _DEFAULT_FAIL_THRESHOLD,
+            float,
+            _validate_threshold,
+            "a float",
+        )
 
     @fail_threshold.setter
     def fail_threshold(cls, val: float | None) -> None:
@@ -178,19 +299,14 @@ class _DefaultsMeta(type):
 
     @property
     def logit_temperature(cls) -> float:
-        with _config_lock:
-            if _state.logit_temperature is not None:
-                return _state.logit_temperature
-            val = os.environ.get("LOGITGATE_TEMPERATURE")
-        if val is None:
-            return 1.0
-        try:
-            vf = float(val)
-        except ValueError as err:
-            from logitgate.exceptions import ConfigurationError
-
-            raise ConfigurationError(f"Invalid LOGITGATE_TEMPERATURE={val!r}: must be a float") from err
-        return _validate_temperature("LOGITGATE_TEMPERATURE", vf)
+        return _read_env_numeric(
+            lambda: _state.logit_temperature,
+            "LOGITGATE_TEMPERATURE",
+            _DEFAULT_LOGIT_TEMPERATURE,
+            float,
+            _validate_temperature,
+            "a float",
+        )
 
     @logit_temperature.setter
     def logit_temperature(cls, val: float | None) -> None:
@@ -214,19 +330,14 @@ class _DefaultsMeta(type):
 
     @property
     def num_ctx(cls) -> int | None:
-        with _config_lock:
-            if _state.num_ctx is not None:
-                return _state.num_ctx
-            val = os.environ.get("LOGITGATE_NUM_CTX")
-        if val is None:
-            return None
-        try:
-            parsed = int(val)
-        except ValueError as err:
-            from logitgate.exceptions import ConfigurationError
-
-            raise ConfigurationError(f"Invalid LOGITGATE_NUM_CTX={val!r}: must be an integer") from err
-        return _validate_num_ctx("LOGITGATE_NUM_CTX", parsed)
+        return _read_env_numeric(
+            lambda: _state.num_ctx,
+            "LOGITGATE_NUM_CTX",
+            None,
+            int,
+            _validate_num_ctx,
+            "an integer",
+        )
 
     @num_ctx.setter
     def num_ctx(cls, val: int | None) -> None:
@@ -235,17 +346,17 @@ class _DefaultsMeta(type):
             _state.num_ctx = validated
 
     @property
-    def save_failures(cls) -> bool:
+    def save_on_fail(cls) -> bool:
         with _config_lock:
-            if _state.save_failures is not None:
-                return _state.save_failures
+            if _state.save_on_fail is not None:
+                return _state.save_on_fail
             return os.environ.get("LOGITGATE_SAVE_FAILURES", "0").lower() in ("1", "true", "yes")
 
-    @save_failures.setter
-    def save_failures(cls, val: bool | None) -> None:
-        validated = None if val is None else _validate_bool("save_failures", val)
+    @save_on_fail.setter
+    def save_on_fail(cls, val: bool | None) -> None:
+        validated = None if val is None else _validate_bool("save_on_fail", val)
         with _config_lock:
-            _state.save_failures = validated
+            _state.save_on_fail = validated
 
     @property
     def snapshot_dir(cls) -> str:
@@ -279,43 +390,29 @@ class _DefaultsMeta(type):
 def _set_verdict_cache(val: VerdictCache | str | Path | Literal[False] | None) -> None:
     if val is None:
         with _config_lock:
-            if _state.owned_cache is not None:
-                _state.owned_cache.close()
-                _state.owned_cache = None
-            _state.cache = None
+            _state.cache_slot.assign(None)
         return
     from logitgate.cache import VerdictCache, resolve_verdict_cache
 
     owns_new = isinstance(val, (str, Path))
     resolved = resolve_verdict_cache(val)
     with _config_lock:
-        if _state.owned_cache is not None and _state.owned_cache is not resolved:
-            _state.owned_cache.close()
-            _state.owned_cache = None
-        _state.cache = resolved
-        if owns_new and isinstance(resolved, VerdictCache):
-            _state.owned_cache = resolved
+        _state.cache_slot.assign(resolved, owns_new=owns_new and isinstance(resolved, VerdictCache))
 
 
 def _set_telemetry_sink(val: TelemetrySink | str | Path | bool | None) -> None:
     if val is None:
         with _config_lock:
-            if _state.owned_telemetry_sink is not None:
-                _state.owned_telemetry_sink.close()
-                _state.owned_telemetry_sink = None
-            _state.telemetry_sink = None
+            _state.telemetry_slot.assign(None)
         return
     from logitgate.telemetry.sinks import TelemetrySink, resolve_telemetry_sink
 
     owns_new = isinstance(val, (str, Path))
     resolved = resolve_telemetry_sink(val)
     with _config_lock:
-        if _state.owned_telemetry_sink is not None and _state.owned_telemetry_sink is not resolved:
-            _state.owned_telemetry_sink.close()
-            _state.owned_telemetry_sink = None
-        _state.telemetry_sink = resolved
-        if owns_new and isinstance(resolved, TelemetrySink):
-            _state.owned_telemetry_sink = resolved
+        _state.telemetry_slot.assign(
+            resolved, owns_new=owns_new and isinstance(resolved, TelemetrySink)
+        )
 
 
 class LogitGateDefaults(metaclass=_DefaultsMeta):
@@ -330,7 +427,7 @@ def configure(
     logit_temperature: float | None = None,
     auto_calibrate: bool | None = None,
     num_ctx: int | None = None,
-    save_failures: bool | None = None,
+    save_on_fail: bool | None = None,
     snapshot_dir: str | None = None,
     telemetry_sink: TelemetrySink | str | Path | bool | None = None,
     cache: VerdictCache | str | Path | Literal[False] | None = None,
@@ -346,7 +443,7 @@ def configure(
             overrides built-in model temperatures and suppresses lazy BYO auto-calibration.
         auto_calibrate: Enables lazy BYO model micro-calibration on unknown models.
         num_ctx: Optional context-window size (``>= 1``) forwarded to local backends.
-        save_failures: Automatically persist replayable snapshots on failed verdicts.
+        save_on_fail: Automatically persist replayable snapshots on failed verdicts.
         snapshot_dir: Directory path where failure snapshots are written.
         telemetry_sink: Optional process-wide `TelemetrySink` instance, JSONL file path,
             or ``False`` to suppress environment-configured telemetry.
@@ -357,14 +454,12 @@ def configure(
         ConfigurationError: If any supplied threshold, temperature, boolean flag, or
             context-window value is invalid or inconsistent (``pass_threshold <= fail_threshold``).
     """
-    from logitgate.exceptions import ConfigurationError
-
     val_pass = None if pass_threshold is None else _validate_threshold("pass_threshold", pass_threshold)
     val_fail = None if fail_threshold is None else _validate_threshold("fail_threshold", fail_threshold)
     val_temp = None if logit_temperature is None else _validate_temperature("logit_temperature", logit_temperature)
     val_auto = None if auto_calibrate is None else _validate_bool("auto_calibrate", auto_calibrate)
     val_ctx = None if num_ctx is None else _validate_num_ctx("num_ctx", num_ctx)
-    val_save = None if save_failures is None else _validate_bool("save_failures", save_failures)
+    val_save = None if save_on_fail is None else _validate_bool("save_on_fail", save_on_fail)
 
     owns_new_sink = False
     resolved_sink: TelemetrySink | Literal[False] | None = None
@@ -389,8 +484,16 @@ def configure(
 
     try:
         with _config_lock:
-            eff_pass = val_pass if val_pass is not None else (_state.pass_threshold if _state.pass_threshold is not None else 0.85)
-            eff_fail = val_fail if val_fail is not None else (_state.fail_threshold if _state.fail_threshold is not None else 0.20)
+            eff_pass = (
+                val_pass
+                if val_pass is not None
+                else (_state.pass_threshold if _state.pass_threshold is not None else _DEFAULT_PASS_THRESHOLD)
+            )
+            eff_fail = (
+                val_fail
+                if val_fail is not None
+                else (_state.fail_threshold if _state.fail_threshold is not None else _DEFAULT_FAIL_THRESHOLD)
+            )
             if (val_pass is not None or val_fail is not None) and eff_pass <= eff_fail:
                 raise ConfigurationError(
                     f"pass_threshold ({eff_pass}) must be strictly greater than fail_threshold ({eff_fail})"
@@ -410,26 +513,13 @@ def configure(
             if val_ctx is not None:
                 _state.num_ctx = val_ctx
             if val_save is not None:
-                _state.save_failures = val_save
+                _state.save_on_fail = val_save
             if snapshot_dir is not None:
                 _state.snapshot_dir = snapshot_dir
             if telemetry_sink is not None:
-                if (
-                    _state.owned_telemetry_sink is not None
-                    and _state.owned_telemetry_sink is not resolved_sink
-                ):
-                    _state.owned_telemetry_sink.close()
-                    _state.owned_telemetry_sink = None
-                _state.telemetry_sink = resolved_sink
-                if owns_new_sink and resolved_sink is not False and resolved_sink is not None:
-                    _state.owned_telemetry_sink = resolved_sink
+                _state.telemetry_slot.assign(resolved_sink, owns_new=owns_new_sink)
             if cache is not None:
-                if _state.owned_cache is not None and _state.owned_cache is not resolved_cache:
-                    _state.owned_cache.close()
-                    _state.owned_cache = None
-                _state.cache = resolved_cache
-                if owns_new_cache and resolved_cache is not False and resolved_cache is not None:
-                    _state.owned_cache = resolved_cache
+                _state.cache_slot.assign(resolved_cache, owns_new=owns_new_cache)
     except BaseException:
         if owns_new_sink and resolved_sink is not False and resolved_sink is not None:
             resolved_sink.close()
@@ -480,9 +570,6 @@ def warn_if_implicit_stub(spec: str) -> None:
         if _warned_implicit_stub or spec != _IMPLICIT_STUB or not is_backend_implicit():
             return
         _warned_implicit_stub = True
-    import warnings
-
-    from logitgate.exceptions import StubBackendWarning
 
     warnings.warn(
         "No LogitGate backend configured; using the offline stub, which returns a fixed "
@@ -507,9 +594,9 @@ def get_default_model() -> str | None:
     return LogitGateDefaults.model
 
 
-def get_default_save_failures() -> bool:
+def get_default_save_on_fail() -> bool:
     """Resolves default failure saving flag via configure() or LOGITGATE_SAVE_FAILURES."""
-    return LogitGateDefaults.save_failures
+    return LogitGateDefaults.save_on_fail
 
 
 def get_default_snapshot_dir() -> str:
@@ -522,51 +609,25 @@ def get_default_auto_calibrate() -> bool:
     return LogitGateDefaults.auto_calibrate
 
 
+def _make_env_telemetry_sink(path: str) -> TelemetrySink:
+    from logitgate.telemetry.sinks import JsonlTelemetrySink
+
+    return JsonlTelemetrySink(path)
+
+
+def _make_env_verdict_cache(path: str) -> VerdictCache:
+    from logitgate.cache import VerdictCache
+
+    return VerdictCache(path=path)
+
+
 def get_default_telemetry_sink() -> TelemetrySink | None:
     """Resolves default `TelemetrySink` via `configure()` or ``LOGITGATE_TELEMETRY_PATH``."""
     with _config_lock:
-        if _state.telemetry_sink is False:
-            return None
-        if _state.telemetry_sink is not None:
-            return _state.telemetry_sink
-        env_raw = os.environ.get("LOGITGATE_TELEMETRY_PATH")
-        if env_raw is None or not env_raw.strip():
-            return None
-        env_path = env_raw.strip()
-        if _state.env_telemetry_sink is not None and _state.env_telemetry_path == env_path:
-            return _state.env_telemetry_sink
-        if _state.env_telemetry_sink is not None:
-            _state.env_telemetry_sink.close()
-            _state.env_telemetry_sink = None
-            _state.env_telemetry_path = None
-        from logitgate.telemetry.sinks import JsonlTelemetrySink
-
-        sink = JsonlTelemetrySink(env_path)
-        _state.env_telemetry_path = env_path
-        _state.env_telemetry_sink = sink
-        return sink
+        return _state.telemetry_slot.get_or_create_env(_make_env_telemetry_sink)
 
 
 def get_default_verdict_cache() -> VerdictCache | None:
     """Resolves default `VerdictCache` via `configure()` or ``LOGITGATE_CACHE_PATH``."""
     with _config_lock:
-        if _state.cache is False:
-            return None
-        if _state.cache is not None:
-            return _state.cache
-        env_raw = os.environ.get("LOGITGATE_CACHE_PATH")
-        if env_raw is None or not env_raw.strip():
-            return None
-        env_path = env_raw.strip()
-        if _state.env_cache is not None and _state.env_cache_path == env_path:
-            return _state.env_cache
-        if _state.env_cache is not None:
-            _state.env_cache.close()
-            _state.env_cache = None
-            _state.env_cache_path = None
-        from logitgate.cache import VerdictCache
-
-        cache = VerdictCache(path=env_path)
-        _state.env_cache_path = env_path
-        _state.env_cache = cache
-        return cache
+        return _state.cache_slot.get_or_create_env(_make_env_verdict_cache)

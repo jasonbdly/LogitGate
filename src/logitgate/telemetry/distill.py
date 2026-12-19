@@ -1,18 +1,16 @@
 from __future__ import annotations
 
-import contextlib
 import json
 import math
-import os
-import tempfile
-import threading
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import IO, Any, Literal
 
+from logitgate._io import atomic_write_text_nofollow
 from logitgate.calibration.profile import CalibrationProfile
 from logitgate.debiasing.inversion import compile_binary_prompt
+from logitgate.debiasing.softmax import clamped_sigmoid
 from logitgate.exceptions import CalibrationError, ConfigurationError
 from logitgate.models import DecisionStatus
 from logitgate.telemetry.models import (
@@ -28,11 +26,11 @@ from logitgate.telemetry.sinks import (
     TelemetrySink,
     _find_student_and_teacher_traces,
     _handle_sink_error,
+    _resolve_teacher_passed,
+    _RotatingJsonlWriter,
     _validate_privacy_and_bounds,
     _validate_target_file_path,
-    open_append_nofollow,
     read_regular_text_nofollow,
-    rotate_jsonl_stream_if_needed,
 )
 
 DistillationMode = Literal["all_escalations", "discrepancies_only"]
@@ -73,23 +71,13 @@ def extract_distillation_record(
     if "rubric" in student_tr.metadata:
         return None
 
-    if record.teacher_passed is not None:
-        teacher_passed = bool(record.teacher_passed)
-    elif "judge_log_odds" in teacher_tr.metadata and isinstance(
-        teacher_tr.metadata["judge_log_odds"], (int, float)
-    ):
-        teacher_passed = float(teacher_tr.metadata["judge_log_odds"]) >= 0.0
-    else:
-        teacher_passed = teacher_tr.status == DecisionStatus.PASSED
+    teacher_passed = _resolve_teacher_passed(record, teacher_tr)
 
-    if "judge_log_odds" in teacher_tr.metadata and isinstance(
-        teacher_tr.metadata["judge_log_odds"], (int, float)
-    ):
-        raw_j_lo = float(teacher_tr.metadata["judge_log_odds"])
+    raw_j_lo_val = teacher_tr.metadata.get("judge_log_odds")
+    if isinstance(raw_j_lo_val, (int, float)) and not isinstance(raw_j_lo_val, bool):
+        raw_j_lo = float(raw_j_lo_val)
         teacher_lo: float | None = raw_j_lo
-        teacher_prob: float | None = round(
-            1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, raw_j_lo)))), 4
-        )
+        teacher_prob: float | None = round(clamped_sigmoid(raw_j_lo), 4)
     else:
         teacher_lo = teacher_tr.log_odds_pass
         teacher_prob = teacher_tr.calibrated_prob
@@ -170,7 +158,6 @@ class DistillationSink(TelemetrySink):
         fsync: bool = False,
         on_error: ErrorPolicy = "warn",
     ) -> None:
-        target = _validate_target_file_path(path, "DistillationSink")
         if mode not in _VALID_DISTILL_MODES:
             raise ConfigurationError(
                 f"Invalid mode={mode!r}: must be one of {sorted(_VALID_DISTILL_MODES)}"
@@ -186,51 +173,47 @@ class DistillationSink(TelemetrySink):
             raise ConfigurationError(
                 f"max_dedupe_keys must be an integer >= 1, got {max_dedupe_keys!r}"
             )
-        if max_bytes is not None and (
-            isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 256
-        ):
-            raise ConfigurationError(
-                f"max_bytes must be an integer >= 256 or None, got {max_bytes!r}"
-            )
-        if isinstance(backup_count, bool) or not isinstance(backup_count, int) or backup_count < 0:
-            raise ConfigurationError(
-                f"backup_count must be an integer >= 0, got {backup_count!r}"
-            )
-        if not isinstance(fsync, bool):
-            raise ConfigurationError(f"fsync must be a bool, got {fsync!r}")
-
-        self.path: Path = target
+        self._writer = _RotatingJsonlWriter(
+            path,
+            label="DistillationSink",
+            max_bytes=max_bytes,
+            backup_count=backup_count,
+            fsync=fsync,
+        )
+        self.path: Path = self._writer.path
         self.mode: DistillationMode = mode
         self.dedupe_by_hash: bool = dedupe_by_hash
         self.max_dedupe_keys: int = max_dedupe_keys
         self.max_candidate_chars: int | None = val_chars
-        self.max_bytes: int | None = max_bytes
-        self.backup_count: int = backup_count
-        self.fsync: bool = fsync
+        self.max_bytes: int | None = self._writer.max_bytes
+        self.backup_count: int = self._writer.backup_count
+        self.fsync: bool = self._writer.fsync
         self.on_error: ErrorPolicy = val_err
         self._seen: OrderedDict[str, None] = OrderedDict()
-        self._lock = threading.Lock()
-        self._handle: IO[str] | None = None
-        self._closed = False
-        self._records_written = 0
 
     @property
     def records_written(self) -> int:
-        return self._records_written
+        return self._writer.records_written
 
-    def _ensure_open_locked(self) -> IO[str]:
-        if self._handle is None:
-            self._handle = open_append_nofollow(self.path)
-        return self._handle
+    @property
+    def _handle(self) -> IO[str] | None:
+        return self._writer._handle
+
+    @_handle.setter
+    def _handle(self, value: IO[str] | None) -> None:
+        self._writer._handle = value
 
     def _rotate_if_needed_locked(self, incoming_bytes: int) -> None:
-        self._handle = rotate_jsonl_stream_if_needed(
-            path=self.path,
-            handle=self._handle,
-            incoming_bytes=incoming_bytes,
-            max_bytes=self.max_bytes,
-            backup_count=self.backup_count,
-        )
+        self._writer._rotate_if_needed_locked(incoming_bytes)
+
+    def _check_and_record_hash_locked(self, key: str) -> bool:
+        if key in self._seen:
+            self._seen.move_to_end(key)
+            return False
+        self._seen[key] = None
+        if len(self._seen) > self.max_dedupe_keys:
+            self._seen.popitem(last=False)
+        return True
 
     def emit(self, record: TelemetryRecord) -> None:
         try:
@@ -242,49 +225,20 @@ class DistillationSink(TelemetrySink):
             if distilled is None:
                 return
             line = json.dumps(distilled.model_dump(mode="json"), allow_nan=False) + "\n"
-            encoded_len = len(line.encode("utf-8"))
-            with self._lock:
-                if self._closed:
-                    return
-                if self.dedupe_by_hash:
-                    key = distilled.candidate_sha256
-                    if key in self._seen:
-                        self._seen.move_to_end(key)
-                        return
-                    self._seen[key] = None
-                    if len(self._seen) > self.max_dedupe_keys:
-                        self._seen.popitem(last=False)
-                self._rotate_if_needed_locked(encoded_len)
-                handle = self._ensure_open_locked()
-                handle.write(line)
-                handle.flush()
-                if self.fsync:
-                    os.fsync(handle.fileno())
-                self._records_written += 1
+            before_write = (
+                (lambda: self._check_and_record_hash_locked(distilled.candidate_sha256))
+                if self.dedupe_by_hash
+                else None
+            )
+            self._writer.write_line(line, before_write=before_write)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             _handle_sink_error(exc, self.on_error, "DistillationSink")
 
     def flush(self) -> None:
-        with self._lock:
-            if self._handle is not None and not self._closed:
-                try:
-                    self._handle.flush()
-                    if self.fsync:
-                        os.fsync(self._handle.fileno())
-                except OSError as exc:
-                    _handle_sink_error(exc, self.on_error, "DistillationSink")
+        self._writer.flush(on_error=self.on_error, sink_name="DistillationSink")
 
     def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            if self._handle is not None:
-                try:
-                    self._handle.flush()
-                    self._handle.close()
-                except OSError:
-                    pass
-                finally:
-                    self._handle = None
+        self._writer.close()
 
 
 def _load_distillation_or_telemetry_jsonl(
@@ -415,6 +369,84 @@ def recalibrate_from_telemetry(
     return profile
 
 
+def _iter_eligible_records(
+    records: Sequence[DistillationRecord],
+    *,
+    dedupe: bool,
+    discrepancies_only: bool,
+) -> Iterator[DistillationRecord]:
+    """Yields distillation records after optional discrepancy filtering and hash deduplication."""
+    seen: set[str] = set()
+    for rec in records:
+        if discrepancies_only and rec.discrepancy_type == "ambiguous_resolved":
+            continue
+        if dedupe:
+            if rec.candidate_sha256 in seen:
+                continue
+            seen.add(rec.candidate_sha256)
+        yield rec
+
+
+def _format_export_rows(
+    rec: DistillationRecord,
+    *,
+    export_format: ExportFormat,
+    include_symmetric_swaps: bool,
+) -> list[dict[str, Any]]:
+    """Formats a single `DistillationRecord` into 1 or 2 JSONL export rows."""
+    if export_format == "calibration_jsonl":
+        return [
+            {
+                "rubric": rec.rubric,
+                "candidate": rec.candidate,
+                "label": rec.teacher_passed,
+                "discrepancy_type": rec.discrepancy_type,
+            }
+        ]
+
+    orientations: list[tuple[str, str, str]] = [("forward", "A", "B")]
+    if include_symmetric_swaps:
+        orientations.append(("reverse", "B", "A"))
+
+    rows: list[dict[str, Any]] = []
+    for orientation, pass_tok, fail_tok in orientations:
+        prompt = compile_binary_prompt(
+            rubric=rec.rubric,
+            candidate=rec.candidate,
+            pass_token=pass_tok,
+            fail_token=fail_tok,
+            query_first=True,
+        )
+        chosen = pass_tok if rec.teacher_passed else fail_tok
+        rejected = fail_tok if rec.teacher_passed else pass_tok
+        if export_format == "sft_jsonl":
+            rows.append(
+                {
+                    "messages": [
+                        {"role": "system", "content": _BINARY_SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                        {"role": "assistant", "content": chosen},
+                    ],
+                    "label": rec.teacher_passed,
+                    "orientation": orientation,
+                    "discrepancy_type": rec.discrepancy_type,
+                }
+            )
+        else:  # dpo_jsonl
+            rows.append(
+                {
+                    "prompt": prompt,
+                    "chosen": chosen,
+                    "rejected": rejected,
+                    "rubric": rec.rubric,
+                    "label": rec.teacher_passed,
+                    "orientation": orientation,
+                    "discrepancy_type": rec.discrepancy_type,
+                }
+            )
+    return rows
+
+
 def export_distillation_dataset(
     source: str | Path | Sequence[DistillationRecord | TelemetryRecord],
     output_path: str | Path,
@@ -454,132 +486,32 @@ def export_distillation_dataset(
     target = _validate_target_file_path(output_path, "Export output")
 
     records = _normalize_distillation_source(source)
-    seen: set[str] = set()
     rows: list[dict[str, Any]] = []
-
-    for rec in records:
-        if discrepancies_only and rec.discrepancy_type == "ambiguous_resolved":
-            continue
-        if dedupe:
-            if rec.candidate_sha256 in seen:
-                continue
-            seen.add(rec.candidate_sha256)
-
-        if format == "calibration_jsonl":
-            rows.append(
-                {
-                    "rubric": rec.rubric,
-                    "candidate": rec.candidate,
-                    "label": rec.teacher_passed,
-                    "discrepancy_type": rec.discrepancy_type,
-                }
+    for rec in _iter_eligible_records(
+        records, dedupe=dedupe, discrepancies_only=discrepancies_only
+    ):
+        rows.extend(
+            _format_export_rows(
+                rec,
+                export_format=format,
+                include_symmetric_swaps=include_symmetric_swaps,
             )
-            continue
-
-        fwd_prompt = compile_binary_prompt(
-            rubric=rec.rubric,
-            candidate=rec.candidate,
-            pass_token="A",
-            fail_token="B",
-            query_first=True,
         )
-        fwd_chosen = "A" if rec.teacher_passed else "B"
-        fwd_rejected = "B" if rec.teacher_passed else "A"
 
-        if format == "sft_jsonl":
-            rows.append(
-                {
-                    "messages": [
-                        {"role": "system", "content": _BINARY_SYSTEM_PROMPT},
-                        {"role": "user", "content": fwd_prompt},
-                        {"role": "assistant", "content": fwd_chosen},
-                    ],
-                    "label": rec.teacher_passed,
-                    "orientation": "forward",
-                    "discrepancy_type": rec.discrepancy_type,
-                }
-            )
-            if include_symmetric_swaps:
-                rev_prompt = compile_binary_prompt(
-                    rubric=rec.rubric,
-                    candidate=rec.candidate,
-                    pass_token="B",
-                    fail_token="A",
-                    query_first=True,
-                )
-                rev_chosen = "B" if rec.teacher_passed else "A"
-                rows.append(
-                    {
-                        "messages": [
-                            {"role": "system", "content": _BINARY_SYSTEM_PROMPT},
-                            {"role": "user", "content": rev_prompt},
-                            {"role": "assistant", "content": rev_chosen},
-                        ],
-                        "label": rec.teacher_passed,
-                        "orientation": "reverse",
-                        "discrepancy_type": rec.discrepancy_type,
-                    }
-                )
-        else:  # dpo_jsonl
-            rows.append(
-                {
-                    "prompt": fwd_prompt,
-                    "chosen": fwd_chosen,
-                    "rejected": fwd_rejected,
-                    "rubric": rec.rubric,
-                    "label": rec.teacher_passed,
-                    "orientation": "forward",
-                    "discrepancy_type": rec.discrepancy_type,
-                }
-            )
-            if include_symmetric_swaps:
-                rev_prompt = compile_binary_prompt(
-                    rubric=rec.rubric,
-                    candidate=rec.candidate,
-                    pass_token="B",
-                    fail_token="A",
-                    query_first=True,
-                )
-                rev_chosen = "B" if rec.teacher_passed else "A"
-                rev_rejected = "A" if rec.teacher_passed else "B"
-                rows.append(
-                    {
-                        "prompt": rev_prompt,
-                        "chosen": rev_chosen,
-                        "rejected": rev_rejected,
-                        "rubric": rec.rubric,
-                        "label": rec.teacher_passed,
-                        "orientation": "reverse",
-                        "discrepancy_type": rec.discrepancy_type,
-                    }
-                )
-
-    target.parent.mkdir(parents=True, exist_ok=True)
     if target.parent.is_symlink() or target.is_symlink():
         raise ConfigurationError(f"Refusing to write export dataset through symlink: '{target}'")
 
     payload = "".join(json.dumps(row, allow_nan=False) + "\n" for row in rows)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    fd_owned = True
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            fd_owned = False
-            handle.write(payload)
-            handle.flush()
-        if target.is_symlink():
-            raise ConfigurationError(f"Refusing to overwrite symlink export target: '{target}'")
-        os.replace(tmp_path, target)
-    except BaseException:
-        if fd_owned:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
+        atomic_write_text_nofollow(
+            target,
+            payload,
+            artifact_name="export dataset",
+            exc_cls=OSError,
+        )
+    except OSError as exc:
+        if "symlink" in str(exc).lower():
+            raise ConfigurationError(str(exc)) from exc
         raise
 
     return len(rows)

@@ -94,6 +94,20 @@ def describe_transport_error(backend: Any, exc: httpx.HTTPError) -> BackendError
     return BackendError(f"{service} request to {base_url} failed: {type(exc).__name__}: {exc}")
 
 
+def _translate_io_error(
+    backend: Any,
+    exc: httpx.HTTPError | httpx.InvalidURL | json.JSONDecodeError,
+) -> BackendError:
+    """Translates low-level transport, URL, and JSON decoding failures into `BackendError`."""
+    if isinstance(exc, httpx.HTTPError):
+        return describe_transport_error(backend, exc)
+    service = getattr(backend, "service_name", type(backend).__name__)
+    base_url = getattr(backend, "base_url", None) or "<unknown url>"
+    if isinstance(exc, httpx.InvalidURL):
+        return BackendError(f"Invalid URL '{base_url}' for {service}: {exc}")
+    return BackendError(f"{service} at {base_url} returned malformed JSON: {exc}")
+
+
 def translate_transport_errors(method: _F) -> _F:
     """Decorates backend I/O methods so callers never see a bare ``httpx`` traceback.
 
@@ -101,26 +115,15 @@ def translate_transport_errors(method: _F) -> _F:
     method (e.g. Ollama's ``think=False`` retry on HTTP 400) still see raw ``httpx`` errors,
     because translation happens only at the method boundary.
     """
+    io_errors = (httpx.HTTPError, httpx.InvalidURL, json.JSONDecodeError)
     if inspect.iscoroutinefunction(method):
 
         @functools.wraps(method)
         async def async_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
             try:
                 return await method(self, *args, **kwargs)
-            except httpx.HTTPError as exc:
-                raise describe_transport_error(self, exc) from exc
-            except httpx.InvalidURL as exc:
-                service = getattr(self, "service_name", type(self).__name__)
-                base_url = getattr(self, "base_url", None) or "<unknown url>"
-                raise BackendError(
-                    f"Invalid URL '{base_url}' for {service}: {exc}"
-                ) from exc
-            except json.JSONDecodeError as exc:
-                service = getattr(self, "service_name", type(self).__name__)
-                base_url = getattr(self, "base_url", None) or "<unknown url>"
-                raise BackendError(
-                    f"{service} at {base_url} returned malformed JSON: {exc}"
-                ) from exc
+            except io_errors as exc:
+                raise _translate_io_error(self, exc) from exc
 
         return cast(_F, async_wrapper)
 
@@ -128,22 +131,95 @@ def translate_transport_errors(method: _F) -> _F:
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         try:
             return method(self, *args, **kwargs)
-        except httpx.HTTPError as exc:
-            raise describe_transport_error(self, exc) from exc
-        except httpx.InvalidURL as exc:
-            service = getattr(self, "service_name", type(self).__name__)
-            base_url = getattr(self, "base_url", None) or "<unknown url>"
-            raise BackendError(
-                f"Invalid URL '{base_url}' for {service}: {exc}"
-            ) from exc
-        except json.JSONDecodeError as exc:
-            service = getattr(self, "service_name", type(self).__name__)
-            base_url = getattr(self, "base_url", None) or "<unknown url>"
-            raise BackendError(
-                f"{service} at {base_url} returned malformed JSON: {exc}"
-            ) from exc
+        except io_errors as exc:
+            raise _translate_io_error(self, exc) from exc
 
     return cast(_F, wrapper)
+
+
+def build_single_token_system_prompt(
+    allowed_tokens: list[str] | None,
+    top_k: int,
+    *,
+    max_top_k: int | None = None,
+) -> tuple[str, int, list[str]]:
+    """Builds the canonical single-token system prompt, effective top_k, and cleaned tokens."""
+    if allowed_tokens:
+        clean_tokens = [t.strip() for t in allowed_tokens if isinstance(t, str) and t.strip()]
+        tokens_hint = f" ({', '.join(clean_tokens)})" if clean_tokens else ""
+        effective_top_k = max(top_k, 2 * len(clean_tokens))
+    else:
+        clean_tokens = []
+        tokens_hint = ""
+        effective_top_k = top_k
+    if max_top_k is not None:
+        effective_top_k = min(effective_top_k, max_top_k)
+    system_prompt = f"Respond with a single character only{tokens_hint}. Do not think or explain."
+    return system_prompt, effective_top_k, clean_tokens
+
+
+def extract_openai_chat_content(
+    data: Any,
+    *,
+    source_label: str = "OpenAI-compatible server",
+) -> tuple[str, int]:
+    """Extracts stripped assistant text and completion token count from an OpenAI chat response."""
+    if not isinstance(data, dict):
+        raise BackendError(f"{source_label} returned non-object JSON payload: {type(data).__name__}")
+    choices = data.get("choices")
+    content = ""
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message")
+        if isinstance(msg, dict) and msg.get("content") is not None:
+            content = str(msg["content"])
+    usage = data.get("usage")
+    tokens = int(usage.get("completion_tokens") or 0) if isinstance(usage, dict) else 0
+    return strip_reasoning_blocks(content), tokens
+
+
+def extract_openai_chat_logprobs(
+    data: Any,
+    *,
+    source_label: str = "OpenAI-compatible server",
+    require_token_key: bool = False,
+    allow_legacy_top_logprobs: bool = False,
+) -> list[dict[str, Any]]:
+    """Extracts first-token top_logprobs entries from an OpenAI-style chat completion payload."""
+    if not isinstance(data, dict):
+        raise BackendError(f"{source_label} returned non-object JSON payload: {type(data).__name__}")
+    choices = data.get("choices")
+    if not choices or not isinstance(choices, list) or not isinstance(choices[0], dict):
+        return []
+    logprobs = choices[0].get("logprobs")
+    if not logprobs or not isinstance(logprobs, dict):
+        return []
+
+    def _normalize_entries(entries: list[Any]) -> list[dict[str, Any]]:
+        return [
+            {
+                "token": str(item.get("token") or ""),
+                "logprob": float(item["logprob"]),
+            }
+            for item in entries
+            if isinstance(item, dict)
+            and (not require_token_key or "token" in item)
+            and item.get("logprob") is not None
+        ]
+
+    content = logprobs.get("content")
+    if content and isinstance(content, list) and isinstance(content[0], dict):
+        top_lps = content[0].get("top_logprobs")
+        if top_lps and isinstance(top_lps, list):
+            return _normalize_entries(top_lps)
+        return []
+
+    if allow_legacy_top_logprobs:
+        top_lps = logprobs.get("top_logprobs")
+        if top_lps and isinstance(top_lps, list):
+            first = top_lps[0] if isinstance(top_lps[0], list) else top_lps
+            if isinstance(first, list):
+                return _normalize_entries(first)
+    return []
 
 
 def strip_reasoning_blocks(text: str) -> str:
@@ -189,7 +265,33 @@ def strip_reasoning_blocks(text: str) -> str:
     return "".join(parts).strip()
 
 
-class LogitBackend(abc.ABC):
+class _CloseableBackend:
+    """Shared resource-lifecycle mixin for synchronous and asynchronous backends."""
+
+    def backend_spec(self) -> str:
+        """Returns the canonical URI specifier string for this backend instance."""
+        return f"custom://{type(self).__name__}"
+
+    def close(self) -> None:
+        """Closes any underlying network connections or resources."""
+
+    async def aclose(self) -> None:
+        """Asynchronously closes any underlying network connections or resources."""
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.aclose()
+
+
+class LogitBackend(_CloseableBackend, abc.ABC):
     """Abstract base class for extracting first-token log-probabilities."""
 
     supports_logprobs: bool = True
@@ -218,26 +320,8 @@ class LogitBackend(abc.ABC):
             None, lambda: self.query_top_logprobs(prompt, top_k, allowed_tokens, **kwargs)
         )
 
-    def close(self) -> None:  # noqa: B027
-        """Closes any underlying network connections or resources."""
 
-    async def aclose(self) -> None:  # noqa: B027
-        """Asynchronously closes any underlying network connections or resources."""
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        self.close()
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(self, *args: object) -> None:
-        await self.aclose()
-
-
-class GenerativeBackend(abc.ABC):
+class GenerativeBackend(_CloseableBackend, abc.ABC):
     """Abstract base class for generative reasoning & diagnostics."""
 
     @abc.abstractmethod
@@ -248,24 +332,6 @@ class GenerativeBackend(abc.ABC):
         """Async variant of generate."""
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, lambda: self.generate(prompt, max_tokens=max_tokens, **kwargs))
-
-    def close(self) -> None:  # noqa: B027
-        """Closes any underlying network connections or resources."""
-
-    async def aclose(self) -> None:  # noqa: B027
-        """Asynchronously closes any underlying network connections or resources."""
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        self.close()
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(self, *args: object) -> None:
-        await self.aclose()
 
 
 def _validate_retry_config(
@@ -533,6 +599,39 @@ class StubBackend(LogitBackend, GenerativeBackend):
     def __repr__(self) -> str:
         return f"StubBackend(default_prob={self.default_prob})"
 
+    def backend_spec(self) -> str:
+        if not self.supports_logprobs:
+            return "stub://no-logprobs"
+        return f"stub://{self.default_prob}" if self.default_prob != 0.95 else "stub://default"
+
+    @staticmethod
+    def _mirror_score_logprobs(
+        entries: list[dict[str, Any]],
+        allowed_tokens: list[str] | None,
+    ) -> list[dict[str, Any]] | None:
+        if not allowed_tokens:
+            return None
+        int_toks = [int(t) for t in allowed_tokens if str(t).isdigit()]
+        if not int_toks:
+            return None
+        mirror = min(int_toks) + max(int_toks)
+        return [
+            {
+                **item,
+                "token": str(mirror - int(item["token"]))
+                if str(item.get("token", "")).strip().isdigit()
+                else item["token"],
+            }
+            for item in entries
+        ]
+
+    def _binary_logprobs(self, primary_token: str, secondary_token: str) -> list[dict[str, Any]]:
+        p = max(min(self.default_prob, 0.9999), 0.0001)
+        return [
+            {"token": primary_token, "logprob": math.log(p)},
+            {"token": secondary_token, "logprob": math.log(1.0 - p)},
+        ]
+
     def query_top_logprobs(
         self,
         prompt: str,
@@ -554,41 +653,19 @@ class StubBackend(LogitBackend, GenerativeBackend):
         # 1. Explicit queue response
         if self.logprob_responses:
             resp = self.logprob_responses[resp_idx % len(self.logprob_responses)]
-            if (
-                len(self.logprob_responses) == 1
-                and is_inverted_scale
-                and allowed_tokens
-            ):
-                int_toks = [int(t) for t in allowed_tokens if str(t).isdigit()]
-                if int_toks:
-                    mirror = min(int_toks) + max(int_toks)
-                    return [
-                        {
-                            **item,
-                            "token": str(mirror - int(item["token"]))
-                            if str(item.get("token", "")).strip().isdigit()
-                            else item["token"],
-                        }
-                        for item in resp
-                    ]
+            if len(self.logprob_responses) == 1 and is_inverted_scale:
+                mirrored = self._mirror_score_logprobs(resp, allowed_tokens)
+                if mirrored is not None:
+                    return mirrored
             return resp
 
         if is_inverted_scale:
             if self.reverse_top_logprobs is not None:
                 return self.reverse_top_logprobs
-            if self.forward_top_logprobs is not None and allowed_tokens:
-                int_toks = [int(t) for t in allowed_tokens if str(t).isdigit()]
-                if int_toks:
-                    mirror = min(int_toks) + max(int_toks)
-                    return [
-                        {
-                            **item,
-                            "token": str(mirror - int(item["token"]))
-                            if str(item.get("token", "")).strip().isdigit()
-                            else item["token"],
-                        }
-                        for item in self.forward_top_logprobs
-                    ]
+            if self.forward_top_logprobs is not None:
+                mirrored = self._mirror_score_logprobs(self.forward_top_logprobs, allowed_tokens)
+                if mirrored is not None:
+                    return mirrored
 
         # Numeric score scale (e.g. ScoreGate 1..5) when no custom logprobs were supplied
         if (
@@ -599,16 +676,11 @@ class StubBackend(LogitBackend, GenerativeBackend):
         ):
             int_toks = sorted(int(str(t).strip()) for t in allowed_tokens)
             low_tok, high_tok = str(int_toks[0]), str(int_toks[-1])
-            p = max(min(self.default_prob, 0.9999), 0.0001)
-            if is_inverted_scale:
-                return [
-                    {"token": low_tok, "logprob": math.log(p)},
-                    {"token": high_tok, "logprob": math.log(1.0 - p)},
-                ]
-            return [
-                {"token": high_tok, "logprob": math.log(p)},
-                {"token": low_tok, "logprob": math.log(1.0 - p)},
-            ]
+            return (
+                self._binary_logprobs(low_tok, high_tok)
+                if is_inverted_scale
+                else self._binary_logprobs(high_tok, low_tok)
+            )
 
         # 2. Check if this is Pass 2 (reversed mapping where A is Fail / violates, or ChoiceGate/RankGate Pass 2)
         is_reverse_pass = (
@@ -637,29 +709,16 @@ class StubBackend(LogitBackend, GenerativeBackend):
             and len(clean_toks) >= 2
             and resp_idx % 2 == 1
         ):
-            p = max(min(self.default_prob, 0.9999), 0.0001)
             shifted_tok = clean_toks[max(1, len(clean_toks) // 2)]
-            return [
-                {"token": shifted_tok, "logprob": math.log(p)},
-                {"token": tok0, "logprob": math.log(1.0 - p)},
-            ]
+            return self._binary_logprobs(shifted_tok, tok0)
 
         if is_reverse_pass:
             if self.reverse_top_logprobs is not None:
                 return self.reverse_top_logprobs
-            p = max(min(self.default_prob, 0.9999), 0.0001)
-            return [
-                {"token": tok1, "logprob": math.log(p)},
-                {"token": tok0, "logprob": math.log(1.0 - p)},
-            ]
-        else:
-            if self.forward_top_logprobs is not None:
-                return self.forward_top_logprobs
-            p = max(min(self.default_prob, 0.9999), 0.0001)
-            return [
-                {"token": tok0, "logprob": math.log(p)},
-                {"token": tok1, "logprob": math.log(1.0 - p)},
-            ]
+            return self._binary_logprobs(tok1, tok0)
+        if self.forward_top_logprobs is not None:
+            return self.forward_top_logprobs
+        return self._binary_logprobs(tok0, tok1)
 
     async def aquery_top_logprobs(
         self,
@@ -700,62 +759,205 @@ def _is_openai_host(netloc: str, path: str) -> bool:
     )
 
 
-def infer_backend_spec(backend: Any) -> str:
-    """Infers a canonical URI specifier string from a resolved backend instance."""
-    if isinstance(backend, str):
-        return backend
-    for _ in range(4):
+def unwrap_backend(backend: Any, *, max_depth: int = 4) -> Any:
+    """Unwraps nested wrapper backends (e.g. CachedBackend) via their `.inner` attribute."""
+    for _ in range(max_depth):
         inner = getattr(backend, "inner", None)
         if isinstance(inner, (LogitBackend, GenerativeBackend)):
             backend = inner
         else:
             break
-    if isinstance(backend, StubBackend):
-        if not backend.supports_logprobs:
-            return "stub://no-logprobs"
-        return f"stub://{backend.default_prob}" if backend.default_prob != 0.95 else "stub://default"
-    cls_name = backend.__class__.__name__
-    base_url = getattr(backend, "base_url", None) or ""
+    return backend
+
+
+def _infer_recurrent_backend_spec(backend: Any) -> str:
     model = getattr(backend, "model", None) or getattr(backend, "model_name", None) or ""
-    if cls_name == "GeminiBackend":
-        clean_model = model.removeprefix("models/") if model else "gemini-2.5-flash"
-        return f"gemini://{clean_model}"
-    if cls_name == "OllamaBackend":
-        host = base_url.replace("http://", "").replace("https://", "").rstrip("/") or "localhost:11434"
-        return f"ollama://{host}/{model}" if model else f"ollama://{host}"
-    if cls_name == "OpenAICompatBackend":
-        host = base_url.replace("https://", "").replace("http://", "").rstrip("/")
-        scheme = "openai" if base_url.startswith("https://") else "vllm"
-        if scheme == "openai" and host == "api.openai.com/v1":
-            return f"openai://{model}" if model else "openai://api.openai.com/v1"
-        return f"{scheme}://{host}/{model}" if model else f"{scheme}://{host}"
-    if cls_name == "LlamaCppBackend":
-        if getattr(backend, "llm", None) is None and base_url:
-            host = base_url.replace("http://", "").replace("https://", "").rstrip("/")
-            return f"llamacpp://{host}/{model}" if model else f"llamacpp://{host}"
-        return f"llamacpp:///{model}" if model else "llamacpp"
-    if cls_name == "RecurrentPyTorchBackend":
-        base_spec = f"recurrent://{model}" if model else "recurrent"
-        q_parts: list[str] = []
-        num_loops = getattr(backend, "num_loops", 2)
-        min_loops = getattr(backend, "min_loops", None)
-        max_loops = getattr(backend, "max_loops", None)
-        kl_threshold = getattr(backend, "kl_threshold", None)
-        device = getattr(backend, "device", "cuda")
-        if num_loops != 2:
-            q_parts.append(f"num_loops={num_loops}")
-        if min_loops is not None:
-            q_parts.append(f"min_loops={min_loops}")
-        if max_loops is not None:
-            q_parts.append(f"max_loops={max_loops}")
-        if kl_threshold is not None:
-            q_parts.append(f"kl_threshold={kl_threshold}")
-        if device != "cuda":
-            q_parts.append(f"device={device}")
-        if q_parts and base_spec != "recurrent":
-            return f"{base_spec}?{'&'.join(q_parts)}"
-        return base_spec
+    base_spec = f"recurrent://{model}" if model else "recurrent"
+    q_parts: list[str] = []
+    num_loops = getattr(backend, "num_loops", 2)
+    min_loops = getattr(backend, "min_loops", None)
+    max_loops = getattr(backend, "max_loops", None)
+    kl_threshold = getattr(backend, "kl_threshold", None)
+    device = getattr(backend, "device", "cuda")
+    if num_loops != 2:
+        q_parts.append(f"num_loops={num_loops}")
+    if min_loops is not None:
+        q_parts.append(f"min_loops={min_loops}")
+    if max_loops is not None:
+        q_parts.append(f"max_loops={max_loops}")
+    if kl_threshold is not None:
+        q_parts.append(f"kl_threshold={kl_threshold}")
+    if device != "cuda":
+        q_parts.append(f"device={device}")
+    if q_parts and base_spec != "recurrent":
+        return f"{base_spec}?{'&'.join(q_parts)}"
+    return base_spec
+
+
+def infer_backend_spec(backend: Any) -> str:
+    """Infers a canonical URI specifier string from a resolved backend instance."""
+    if isinstance(backend, str):
+        return backend
+    backend = unwrap_backend(backend)
+    cls_name = type(backend).__name__
+    cls_spec_fn = getattr(type(backend), "backend_spec", None)
+    if cls_name == "RecurrentPyTorchBackend" and cls_spec_fn in (None, _CloseableBackend.backend_spec):
+        return _infer_recurrent_backend_spec(backend)
+    spec_fn = getattr(backend, "backend_spec", None)
+    if callable(spec_fn):
+        spec = spec_fn()
+        if isinstance(spec, str) and spec:
+            return spec
     return f"custom://{cls_name}"
+
+
+def _uri_model(parsed_path: str) -> str | None:
+    if not parsed_path:
+        return None
+    stripped = parsed_path.removeprefix("/")
+    return stripped or None
+
+
+def _resolve_stub_spec(spec: str, kwargs: dict[str, Any]) -> StubBackend:
+    if spec in ("stub://no-logprobs", "stub://unsupported"):
+        return StubBackend(supports_logprobs=False, **kwargs)
+    prob = 0.95
+    if "/" in spec and spec not in ("stub://", "stub://default"):
+        part = spec.split("/")[-1]
+        if part in ("no-logprobs", "unsupported"):
+            return StubBackend(supports_logprobs=False, **kwargs)
+        with contextlib.suppress(ValueError):
+            prob = float(part)
+    return StubBackend(default_prob=prob, **kwargs)
+
+
+def _resolve_gemini_spec(
+    spec: str,
+    model: str | None,
+    env_model: str | None,
+    kwargs: dict[str, Any],
+) -> LogitBackend:
+    from logitgate.backends.gemini import GeminiBackend
+
+    parsed = urlparse(spec) if spec.startswith("gemini://") else None
+    uri_gemini_model: str | None = None
+    if parsed is not None:
+        if parsed.netloc:
+            if parsed.netloc == "models" and parsed.path:
+                uri_gemini_model = parsed.path.lstrip("/")
+            else:
+                raw_net = f"{parsed.netloc}{parsed.path}".strip("/")
+                uri_gemini_model = raw_net or None
+        elif parsed.path:
+            uri_gemini_model = parsed.path.strip("/").removeprefix("models/").strip("/") or None
+    effective_model = model or uri_gemini_model or env_model or "gemini-2.5-flash"
+    return GeminiBackend(model=effective_model, **kwargs)
+
+
+def _resolve_ollama_spec(
+    spec: str,
+    model: str | None,
+    env_model: str | None,
+    kwargs: dict[str, Any],
+) -> LogitBackend:
+    from logitgate.backends.ollama import OllamaBackend
+
+    parsed = urlparse(spec)
+    netloc = parsed.netloc
+    path = parsed.path or ""
+    is_ollama_model_shorthand = bool(netloc and not path and not _is_openai_host(netloc, path))
+    if is_ollama_model_shorthand:
+        # Model-only shorthand `ollama://gemma4:e4b`, `ollama://qwen2.5:7b`, `ollama://llama3.2`, or `ollama://llama3`
+        uri_ollama_model: str | None = netloc
+        netloc = "localhost:11434"
+    else:
+        netloc = netloc or "localhost:11434"
+        uri_ollama_model = _uri_model(path)
+    effective_model = model or uri_ollama_model or env_model or "qwen2.5:7b"
+    return OllamaBackend(base_url=f"http://{netloc}", model=effective_model, **kwargs)
+
+
+def _resolve_openai_compat_spec(
+    spec: str,
+    model: str | None,
+    env_model: str | None,
+    kwargs: dict[str, Any],
+) -> LogitBackend:
+    from logitgate.backends.openai_compat import OpenAICompatBackend
+
+    parsed = urlparse(spec)
+    is_openai = spec.startswith("openai://")
+    scheme = "https" if is_openai else "http"
+    netloc = parsed.netloc
+    path = parsed.path or ""
+    uri_model_opt: str | None = None
+
+    # Handle shorthand `openai://gpt-4o-mini` or `vllm://Qwen/Qwen2.5-7B-Instruct`
+    if not _is_openai_host(netloc, path):
+        uri_model_opt = f"{netloc}{path}".strip("/") or None
+        base_url = "https://api.openai.com/v1" if is_openai else "http://localhost:8000/v1"
+    else:
+        if not netloc:
+            netloc = "api.openai.com" if is_openai else "localhost:8000"
+        if "/v1" in path:
+            prefix, _, after = path.partition("/v1")
+            api_path = f"{prefix}/v1"
+            uri_model_opt = after.strip("/") or None
+        else:
+            api_path = "/v1"
+            uri_model_opt = path.strip("/") or None
+        base_url = f"{scheme}://{netloc}{api_path}"
+
+    effective_model = model or uri_model_opt or env_model or "gpt-4o-mini"
+    return OpenAICompatBackend(base_url=base_url, model=effective_model, **kwargs)
+
+
+def _resolve_llamacpp_spec(
+    spec: str,
+    model: str | None,
+    env_model: str | None,
+    kwargs: dict[str, Any],
+) -> LogitBackend:
+    from logitgate.backends.llamacpp import LlamaCppBackend
+
+    if spec == "llamacpp":
+        return LlamaCppBackend(model=model or env_model, **kwargs)
+    parsed = urlparse(spec)
+    if parsed.netloc and not (parsed.netloc.endswith(".gguf") and ":" not in parsed.netloc):
+        effective_model_opt = model or _uri_model(parsed.path) or env_model
+        return LlamaCppBackend(base_url=f"http://{parsed.netloc}", model=effective_model_opt, **kwargs)
+    raw_local = f"{parsed.netloc}{parsed.path}" if parsed.netloc else parsed.path.removeprefix("/")
+    effective_model_opt = model or (raw_local or None) or env_model
+    return LlamaCppBackend(base_url="", model=effective_model_opt, **kwargs)
+
+
+def _resolve_recurrent_spec(
+    spec: str,
+    model: str | None,
+    env_model: str | None,
+    kwargs: dict[str, Any],
+) -> LogitBackend:
+    from logitgate.backends.recurrent import RecurrentPyTorchBackend
+
+    uri_model = None
+    rec_kwargs = dict(kwargs)
+    if spec.startswith("recurrent://"):
+        parsed_rec = urlparse(spec)
+        if parsed_rec.netloc:
+            uri_model = f"{parsed_rec.netloc}{parsed_rec.path}"
+        elif parsed_rec.path:
+            uri_model = parsed_rec.path
+        if parsed_rec.query:
+            qparams = parse_qs(parsed_rec.query)
+            for int_key in ("num_loops", "min_loops", "max_loops"):
+                if int_key in qparams and int_key not in rec_kwargs:
+                    rec_kwargs[int_key] = int(qparams[int_key][-1])
+            if "kl_threshold" in qparams and "kl_threshold" not in rec_kwargs:
+                rec_kwargs["kl_threshold"] = float(qparams["kl_threshold"][-1])
+            if "device" in qparams and "device" not in rec_kwargs:
+                rec_kwargs["device"] = qparams["device"][-1]
+    target_model = model or uri_model or env_model or "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
+    return RecurrentPyTorchBackend(model_name=target_model, **rec_kwargs)
 
 
 def resolve_logit_backend(
@@ -799,122 +1001,17 @@ def resolve_logit_backend(
         or spec == "stub://default"
         or spec in ("stub://no-logprobs", "stub://unsupported")
     ):
-        if spec in ("stub://no-logprobs", "stub://unsupported"):
-            return StubBackend(supports_logprobs=False, **kwargs)
-        prob = 0.95
-        if "/" in spec and spec not in ("stub://", "stub://default"):
-            part = spec.split("/")[-1]
-            if part in ("no-logprobs", "unsupported"):
-                return StubBackend(supports_logprobs=False, **kwargs)
-            with contextlib.suppress(ValueError):
-                prob = float(part)
-        return StubBackend(default_prob=prob, **kwargs)
-
-    def _uri_model(parsed_path: str) -> str | None:
-        if not parsed_path:
-            return None
-        stripped = parsed_path.removeprefix("/")
-        return stripped or None
-
+        return _resolve_stub_spec(spec, kwargs)
     if spec.startswith("gemini://") or spec == "gemini":
-        from logitgate.backends.gemini import GeminiBackend
-        parsed = urlparse(spec) if spec.startswith("gemini://") else None
-        uri_gemini_model: str | None = None
-        if parsed is not None:
-            if parsed.netloc:
-                if parsed.netloc == "models" and parsed.path:
-                    uri_gemini_model = parsed.path.lstrip("/")
-                else:
-                    raw_net = f"{parsed.netloc}{parsed.path}".strip("/")
-                    uri_gemini_model = raw_net or None
-            elif parsed.path:
-                uri_gemini_model = parsed.path.strip("/").removeprefix("models/").strip("/") or None
-        effective_model = model or uri_gemini_model or env_model or "gemini-2.5-flash"
-        return GeminiBackend(model=effective_model, **kwargs)
-
+        return _resolve_gemini_spec(spec, model, env_model, kwargs)
     if spec.startswith("ollama://"):
-        from logitgate.backends.ollama import OllamaBackend
-        parsed = urlparse(spec)
-        netloc = parsed.netloc
-        path = parsed.path or ""
-        uri_ollama_model: str | None = None
-        is_ollama_model_shorthand = bool(
-            netloc
-            and not path
-            and not _is_openai_host(netloc, path)
-        )
-        if is_ollama_model_shorthand:
-            # Model-only shorthand `ollama://gemma4:e4b`, `ollama://qwen2.5:7b`, `ollama://llama3.2`, or `ollama://llama3`
-            uri_ollama_model = netloc
-            netloc = "localhost:11434"
-        else:
-            netloc = netloc or "localhost:11434"
-            uri_ollama_model = _uri_model(path)
-        effective_model = model or uri_ollama_model or env_model or "qwen2.5:7b"
-        return OllamaBackend(base_url=f"http://{netloc}", model=effective_model, **kwargs)
-
+        return _resolve_ollama_spec(spec, model, env_model, kwargs)
     if spec.startswith(("openai://", "vllm://")):
-        from logitgate.backends.openai_compat import OpenAICompatBackend
-        parsed = urlparse(spec)
-        is_openai = spec.startswith("openai://")
-        scheme = "https" if is_openai else "http"
-        netloc = parsed.netloc
-        path = parsed.path or ""
-        uri_model_opt: str | None = None
-
-        # Handle shorthand `openai://gpt-4o-mini` or `vllm://Qwen/Qwen2.5-7B-Instruct`
-        is_host = _is_openai_host(netloc, path)
-        if not is_host:
-            uri_model_opt = f"{netloc}{path}".strip("/") or None
-            base_url = "https://api.openai.com/v1" if is_openai else "http://localhost:8000/v1"
-        else:
-            if not netloc:
-                netloc = "api.openai.com" if is_openai else "localhost:8000"
-            if "/v1" in path:
-                prefix, _, after = path.partition("/v1")
-                api_path = f"{prefix}/v1"
-                uri_model_opt = after.strip("/") or None
-            else:
-                api_path = "/v1"
-                uri_model_opt = path.strip("/") or None
-            base_url = f"{scheme}://{netloc}{api_path}"
-
-        effective_model = model or uri_model_opt or env_model or "gpt-4o-mini"
-        return OpenAICompatBackend(base_url=base_url, model=effective_model, **kwargs)
-
+        return _resolve_openai_compat_spec(spec, model, env_model, kwargs)
     if spec.startswith("llamacpp://") or spec == "llamacpp":
-        from logitgate.backends.llamacpp import LlamaCppBackend
-        if spec == "llamacpp":
-            return LlamaCppBackend(model=model or env_model, **kwargs)
-        parsed = urlparse(spec)
-        if parsed.netloc and not (parsed.netloc.endswith(".gguf") and ":" not in parsed.netloc):
-            effective_model_opt = model or _uri_model(parsed.path) or env_model
-            return LlamaCppBackend(base_url=f"http://{parsed.netloc}", model=effective_model_opt, **kwargs)
-        raw_local = f"{parsed.netloc}{parsed.path}" if parsed.netloc else (parsed.path.removeprefix("/"))
-        effective_model_opt = model or (raw_local or None) or env_model
-        return LlamaCppBackend(base_url="", model=effective_model_opt, **kwargs)
-
+        return _resolve_llamacpp_spec(spec, model, env_model, kwargs)
     if spec.startswith("recurrent://") or spec == "recurrent":
-        from logitgate.backends.recurrent import RecurrentPyTorchBackend
-        uri_model = None
-        rec_kwargs = dict(kwargs)
-        if spec.startswith("recurrent://"):
-            parsed_rec = urlparse(spec)
-            if parsed_rec.netloc:
-                uri_model = f"{parsed_rec.netloc}{parsed_rec.path}"
-            elif parsed_rec.path:
-                uri_model = parsed_rec.path
-            if parsed_rec.query:
-                qparams = parse_qs(parsed_rec.query)
-                for int_key in ("num_loops", "min_loops", "max_loops"):
-                    if int_key in qparams and int_key not in rec_kwargs:
-                        rec_kwargs[int_key] = int(qparams[int_key][-1])
-                if "kl_threshold" in qparams and "kl_threshold" not in rec_kwargs:
-                    rec_kwargs["kl_threshold"] = float(qparams["kl_threshold"][-1])
-                if "device" in qparams and "device" not in rec_kwargs:
-                    rec_kwargs["device"] = qparams["device"][-1]
-        target_model = model or uri_model or env_model or "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
-        return RecurrentPyTorchBackend(model_name=target_model, **rec_kwargs)
+        return _resolve_recurrent_spec(spec, model, env_model, kwargs)
 
     # Fallback to Ollama or Stub
     if "stub" in spec:
@@ -922,6 +1019,7 @@ def resolve_logit_backend(
 
     # A bare spec such as "qwen2.5:7b" is treated as an Ollama model name.
     from logitgate.backends.ollama import OllamaBackend
+
     return OllamaBackend(model=model or spec, **kwargs)
 
 

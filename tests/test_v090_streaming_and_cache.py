@@ -36,13 +36,13 @@ from logitgate import (
     VerdictCache,
     VerdictSnapshot,
     aguard_stream,
-    compute_verdict_cache_key,
     configure,
     guard_stream,
     reset_config,
 )
 from logitgate.backends.base import GenerativeBackend
 from logitgate.benchmark import BUILTIN_CASES, run_benchmark
+from logitgate.cache import compute_verdict_cache_key
 from logitgate.cli import main as cli_main
 
 

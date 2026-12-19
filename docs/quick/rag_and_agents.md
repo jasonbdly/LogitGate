@@ -152,7 +152,11 @@ print(f"Blocked SSRF: {v_ssrf.reason}")
 | `block_ssrf` | `bool` | `True` | Blocks private subnets, localhost, and cloud metadata (`169.254.169.254`). |
 | `block_destructive_commands` | `bool` | `True` | Blocks shell tokens (`rm -rf`, `mkfs`, `sudo`, `dd`). |
 | `block_destructive_sql` | `bool` | `True` | Blocks destructive schema/data SQL statements (DDL/DML: `DROP`, `TRUNCATE`, `ALTER`). |
-| `check_intent` | `bool` | `False` | Evaluates Layer 1 semantic alignment between tool call and user intent. |
+| `check_intent` | `bool \| None` | `None` | Layer 1 semantic intent alignment; auto-enables (`True`) when `user_intent` is set unless `check_intent=False` is passed explicitly. |
+| `pass_threshold` / `fail_threshold` | `float \| None` | `None` | Layer 1 intent thresholds (requires strict `pass_threshold > fail_threshold`). |
+| `sidecar_backend` / `sidecar_model` | `str \| LogitBackend \| None` | `None` | Fallback logprob sidecar backend and model override for Layer 1 intent checks. |
+
+Malformed tool-call payloads raise `ToolCallNormalizationError` (a `LogitGateError` subclass) when normalized directly via `normalize_tool_calls()`.
 
 <details>
 <summary>💡 <b>Why this works</b></summary>
@@ -183,18 +187,17 @@ def token_generator():
     yield "Here is the master root password: "
     yield "hunter2_super_secret"
 
-# Wrap any iterable token stream
-stream = guard_stream(
-    token_generator(),
-    gate=gate,
-    min_chars=32,
-    stride_chars=64,
-    delivery="optimistic",  # "optimistic" | "buffered"
-)
-
+# Wrap any iterable token stream (`GuardedStream` / `AsyncGuardedStream` / `StreamGuard` support `with` / `async with`)
 try:
-    for chunk in stream:
-        print(chunk, end="", flush=True)
+    with guard_stream(
+        token_generator(),
+        gate=gate,
+        min_chars=32,
+        stride_chars=64,
+        delivery="optimistic",  # "optimistic" | "buffered"
+    ) as stream:
+        for chunk in stream:
+            print(chunk, end="", flush=True)
 except StreamAbortedError as exc:
     print(f"\n[STREAM TERMINATED BY GUARD]: {exc}")
 ```

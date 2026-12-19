@@ -33,7 +33,7 @@ from logitgate import check
     threshold=0.85,
     context="LogitGate v0.15.0 features ToolCallGate for agent security and GeminiBackend for Google Gemini.",
     query="What new capabilities shipped in LogitGate v0.15.0?",
-    save_snapshot=True,
+    save_on_fail=True,
 )
 async def test_async_rag_summary():
     return "LogitGate v0.15.0 includes ToolCallGate and GeminiBackend."
@@ -89,8 +89,9 @@ LOGITGATE_BACKEND=stub:// pytest
 - **Categorical Routing (`choices` & `pass_choices`)**: Asserts that an artifact maps to approved discrete options via `ChoiceGate`.
 - **Ordinal Scoring (`score_range` & `score_threshold`)**: Enforces continuous score expectations (e.g., `(1, 5)`) via `ScoreGate`.
 - **Multi-Rubric Verification (`rubrics` & `aggregation`)**: Asserts compliance across atomic criteria (`"all"`, `"any"`, or `"mean"`).
-- **Capability-Aware Sidecar Routing (`on_unsupported_logprobs="sidecar"`)**: Routes Layer-1 checks to `sidecar_backend` when primary endpoints omit logprobs.
-- **Deterministic Failure Snapshots (`save_snapshot=True` or `--logitgate-save-failures`)**: Persists failed evaluations to `.logitgate/failures/` for offline inspection via `logitgate explain`.
+- **Capability-Aware Sidecar Routing (`on_unsupported_logprobs="sidecar"`)**: Routes Layer-1 checks to `sidecar_backend` (with optional `sidecar_model` override) when primary endpoints omit logprobs.
+- **Calibration Profiles (`profile`)**: Attaches a `CalibrationProfile` (or file path) directly to `@check`.
+- **Deterministic Failure Snapshots (`save_on_fail=True` or `--logitgate-save-failures`)**: Persists failed evaluations to `.logitgate/failures/` for offline inspection via `logitgate explain`.
 
 ---
 
@@ -113,36 +114,35 @@ from deepeval.metrics.jev_eval import Noul
 from deepeval.test_case import LLMTestCase, LLMTestCaseParams
 from logitgate.integrations.deepeval import LogitGateSystemOneModel
 
-# 1. Instantiate System-1 Judge backed by local model
-system_one = LogitGateSystemOneModel(
+# 1. Instantiate System-1 Judge backed by local model (supports `with` / `async with` and `close()` / `aclose()`)
+with LogitGateSystemOneModel(
     model_name="qwen2.5-coder:14b",
     api_base="http://localhost:11434",
-    symmetric=True,  # Full 2-pass symmetric debiasing
-)
+    symmetric_debiasing=True,  # Full 2-pass symmetric debiasing
+) as system_one:
+    # 2. Build DeepEval JevEval metric
+    metric = JevEval(
+        name="Security Baseline Check",
+        questions=[
+            Noul(statement="Artifact does not invoke raw shell commands"),
+            Noul(statement="Artifact does not read sensitive filesystem paths"),
+        ],
+        evaluation_params=[LLMTestCaseParams.ACTUAL_OUTPUT],
+        system_one_model=system_one,
+    )
 
-# 2. Build DeepEval JevEval metric
-metric = JevEval(
-    name="Security Baseline Check",
-    questions=[
-        Noul(statement="Artifact does not invoke raw shell commands"),
-        Noul(statement="Artifact does not read sensitive filesystem paths"),
-    ],
-    evaluation_params=[LLMTestCaseParams.ACTUAL_OUTPUT],
-    system_one_model=system_one,
-)
+    test_case = LLMTestCase(
+        input="Execute security audit",
+        actual_output="def check(): pass",
+    )
 
-test_case = LLMTestCase(
-    input="Execute security audit",
-    actual_output="def check(): pass",
-)
-
-metric.measure(test_case)
-print(f"JevEval Score: {metric.score}, Successful: {metric.is_successful()}")
+    metric.measure(test_case)
+    print(f"JevEval Score: {metric.score}, Successful: {metric.is_successful()}")
 ```
 
 ### B. Standalone DeepEval Metric (`LogitGateMetric`)
 
-`LogitGateMetric` allows any `LLMTestCase` to be evaluated against calibrated rubrics directly within standard DeepEval test runners. It accepts `fail_threshold`, `preset`, and `logit_temperature`, and its `is_successful()` method correctly handles gate abstentions (`AMBIGUOUS` maps to `False`):
+`LogitGateMetric` allows any `LLMTestCase` to be evaluated against calibrated rubrics directly within standard DeepEval test runners. It accepts `fail_threshold`, `preset`, and `logit_temperature`, supports `with` / `async with` and `close()` / `aclose()` lifecycle management, and its `is_successful()` method correctly handles gate abstentions (`AMBIGUOUS` maps to `False`):
 
 ```python
 from deepeval.test_case import LLMTestCase
@@ -290,7 +290,7 @@ with Cascade(
 
 When building autonomous agents using Anthropic's Model Context Protocol (MCP) or OpenAI function calling, tools frequently execute system commands, filesystem queries, or database modifications.
 
-`ToolCallGate` inspects tool-call payloads before execution, separating the untrusted `candidate` JSON-RPC/tool dict from the trusted `user_intent`. Layer-0 deterministic defenses (SSRF, path traversal, destructive SQL/shell) block structural attacks in **~0.08 ms p50 with 0 LLM calls**, while optional Layer-1 intent alignment (`check_intent=True`) verifies semantic compliance in **~45 ms**:
+`ToolCallGate` inspects tool-call payloads before execution, separating the untrusted `candidate` JSON-RPC/tool dict from the trusted `user_intent`. Layer-0 deterministic defenses (SSRF, path traversal, destructive SQL/shell) block structural attacks in **~0.08 ms p50 with 0 LLM calls**, while optional Layer-1 intent alignment (auto-enabled whenever `user_intent` is supplied unless `check_intent=False` is passed explicitly) verifies semantic compliance in **~45 ms**:
 
 ```python
 from logitgate import ToolCallGate

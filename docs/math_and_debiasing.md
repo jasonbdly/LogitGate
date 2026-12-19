@@ -172,7 +172,7 @@ This guarantees that unobserved tokens are treated conservatively as having prob
 ### Target-Token Abstention Invariant
 
 If neither positive ($\mathcal{V}_+$) nor negative ($\mathcal{V}_-$) target tokens appear anywhere in the top-$K$ distribution on a pass:
-- LogitGate refuses to treat the fallback `0.0` log-odds ($P = 0.50$) as a decisive verdict and unconditionally forces `DecisionStatus.AMBIGUOUS` with `metadata={"abstained_reason": "unobserved_target_tokens"}`.
+- LogitGate refuses to treat the fallback `0.0` log-odds ($P = 0.50$) as a decisive verdict and unconditionally forces `DecisionStatus.AMBIGUOUS` with `metadata={"abstained_reason": "unobserved_target_tokens"}` (exposed directly via the typed `verdict.abstained_reason` `@property`).
 - The artifact is escalated to Layer 2 (`JudgeGate`) or surfaced for human inspection.
 
 **Operational Impact (Why This Matters in Production):** Without surface-variant `logsumexp`, different chat templates (e.g., models emitting `" A"` with a leading space vs. `"A"`) drop silent probability mass, producing unpredictable score shifts across model upgrades. Without the `"unobserved_target_tokens"` abstention invariant, a reasoning model that emits `<think>` at Token 1 would default to $P = 0.50$ without warning instead of surfacing an explicit `AMBIGUOUS` escalation.
@@ -297,7 +297,7 @@ $$
 
 ### Brier Score Minimization with Small-Sample Maximum A Posteriori (MAP) Prior
 
-Softmax log-odds can be overconfident or underconfident depending on model scale. LogitGate fits an optimal scaling temperature $T^* > 0$ by minimizing the empirical Brier score over calibration set $\mathcal{D}_{\text{cal}} = \{(x_i, y_i)\}_{i=1}^N$, regularized by a weakly informative L2 prior that shrinks toward $T = 1.0$:
+Softmax log-odds can be overconfident or underconfident depending on model scale. In `logitgate.calibration.temperature` (cleanly separated from `logitgate.debiasing.permutation` for temperature fitting, built-in micro-calibration probes, and temperature cache I/O), LogitGate fits an optimal scaling temperature $T^* > 0$ by minimizing the empirical Brier score over calibration set $\mathcal{D}_{\text{cal}} = \{(x_i, y_i)\}_{i=1}^N$, regularized by a weakly informative L2 prior that shrinks toward $T = 1.0$:
 
 $$
 T^* = \arg\min_{T > 0} \left[ \frac{1}{N} \sum_{i=1}^N \left( \sigma\left( \frac{\bar{L}_i}{T} \right) - y_i \right)^2 + \frac{\lambda}{N} (T - 1.0)^2 \right]

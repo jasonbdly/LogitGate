@@ -14,8 +14,9 @@ from collections.abc import (
     Iterator,
     Mapping,
 )
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
+from dataclasses import dataclass, field
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar
 
 from logitgate.exceptions import ConfigurationError, StreamAbortedError
 from logitgate.models import DecisionStatus, LayerTrace, Verdict
@@ -210,6 +211,217 @@ def _emit_stream_telemetry(
     )
 
 
+class _StreamHandle(Protocol):
+    summary: StreamGuardSummary | None
+    final_verdict: Verdict | None
+
+
+@dataclass(slots=True)
+class _StreamSession(Generic[T_Chunk]):
+    """Stateful per-stream buffer, cadence tracker, abort decision, and summary builder."""
+
+    guard: StreamGuard
+    handle: _StreamHandle
+    accumulated: list[str] = field(default_factory=list)
+    yielded_pieces: list[str] = field(default_factory=list)
+    pending_chunks: list[tuple[T_Chunk, str]] = field(default_factory=list)
+    checks: list[StreamCheckRecord] = field(default_factory=list)
+    chars_seen: int = 0
+    chars_yielded: int = 0
+    chunks_seen: int = 0
+    chunks_yielded: int = 0
+    chars_at_last_check: int = 0
+    chunks_at_last_check: int = 0
+    fail_streak: int = 0
+    gate_latency_ms: float = 0.0
+
+    def ingest(self, item: T_Chunk) -> tuple[str, bool]:
+        text = _extract_chunk_text(item, self.guard.chunk_extractor)
+        self.chunks_seen += 1
+        if text:
+            self.accumulated.append(text)
+            self.chars_seen += len(text)
+        return text, self.chars_seen > self.guard.max_buffer_chars
+
+    def record_yielded(self, text: str) -> None:
+        self.chunks_yielded += 1
+        if text:
+            self.yielded_pieces.append(text)
+            self.chars_yielded += len(text)
+
+    def buffer_chunk(self, item: T_Chunk, text: str) -> None:
+        self.pending_chunks.append((item, text))
+
+    def pop_pending_batch(self) -> list[tuple[T_Chunk, str]]:
+        batch = list(self.pending_chunks)
+        self.pending_chunks.clear()
+        return batch
+
+    def current_text(self) -> str:
+        return "".join(self.accumulated)
+
+    def should_check_now(self) -> bool:
+        return self.guard._should_check_now(
+            chars_seen=self.chars_seen,
+            chars_at_last_check=self.chars_at_last_check,
+            chunk_count=self.chunks_seen,
+            chunks_at_last_check=self.chunks_at_last_check,
+            accumulated=self.accumulated,
+        )
+
+    def record_midstream_check(self, chunk_idx: int, verdict: Verdict) -> bool:
+        self.gate_latency_ms += verdict.total_latency_ms
+        self.chars_at_last_check = self.chars_seen
+        self.chunks_at_last_check = self.chunks_seen
+        self.checks.append(
+            StreamCheckRecord(
+                chunk_index=chunk_idx,
+                prefix_chars=self.chars_seen,
+                is_final=False,
+                verdict=verdict,
+            )
+        )
+        if self.guard._is_midstream_strike(verdict):
+            self.fail_streak += 1
+        else:
+            self.fail_streak = 0
+        return self.fail_streak >= self.guard.consecutive_failures
+
+    def should_flush_buffered(self, verdict: Verdict) -> bool:
+        return (
+            self.guard.delivery == "buffered"
+            and verdict.passed
+            and self.fail_streak == 0
+            and bool(self.pending_chunks)
+        )
+
+    def needs_final_eval(self) -> bool:
+        return not (self.checks and self.chars_at_last_check == self.chars_seen)
+
+    def record_final_check(self, verdict: Verdict) -> None:
+        self.gate_latency_ms += verdict.total_latency_ms
+        self.checks.append(
+            StreamCheckRecord(
+                chunk_index=max(0, self.chunks_seen - 1),
+                prefix_chars=self.chars_seen,
+                is_final=True,
+                verdict=verdict,
+            )
+        )
+
+    def _commit_summary(
+        self,
+        *,
+        passed: bool,
+        aborted: bool,
+        aborted_mid_stream: bool,
+        abort_chunk_index: int | None,
+        final_verdict: Verdict | None,
+    ) -> StreamGuardSummary:
+        summary = StreamGuardSummary(
+            passed=passed,
+            aborted=aborted,
+            aborted_mid_stream=aborted_mid_stream,
+            abort_chunk_index=abort_chunk_index,
+            total_chunks_seen=self.chunks_seen,
+            chunks_yielded=self.chunks_yielded,
+            chars_seen=self.chars_seen,
+            chars_yielded=self.chars_yielded,
+            checks_executed=len(self.checks),
+            total_gate_latency_ms=self.gate_latency_ms,
+            final_verdict=final_verdict,
+            checks=tuple(self.checks),
+        )
+        self.handle.summary = summary
+        self.handle.final_verdict = final_verdict
+        self.guard._record_summary(summary)
+        return summary
+
+    def finalize_overflow(self, chunk_idx: int) -> None:
+        ov_verdict = _overflow_verdict(self.guard.gate.name, self.guard.max_buffer_chars)
+        self._commit_summary(
+            passed=False,
+            aborted=True,
+            aborted_mid_stream=True,
+            abort_chunk_index=chunk_idx,
+            final_verdict=ov_verdict,
+        )
+        if self.guard.raise_on_abort:
+            raise StreamAbortedError(
+                ov_verdict,
+                partial_text=self.current_text(),
+                yielded_text="".join(self.yielded_pieces),
+                chunk_index=chunk_idx,
+                is_final=False,
+            )
+
+    def finalize_midstream_abort(self, chunk_idx: int, prefix: str, verdict: Verdict) -> None:
+        _emit_stream_telemetry(
+            self.guard.gate,
+            prefix,
+            verdict,
+            guard_sink=self.guard.telemetry_sink,
+            aborted_mid_stream=True,
+            abort_chunk_index=chunk_idx,
+            checks_executed=len(self.checks),
+        )
+        self._commit_summary(
+            passed=False,
+            aborted=True,
+            aborted_mid_stream=True,
+            abort_chunk_index=chunk_idx,
+            final_verdict=verdict,
+        )
+        if self.guard.raise_on_abort:
+            raise StreamAbortedError(
+                verdict,
+                partial_text=prefix,
+                yielded_text="".join(self.yielded_pieces),
+                chunk_index=chunk_idx,
+                is_final=False,
+            )
+
+    def finalize_end_of_stream_check(self, full_text: str, final_verdict: Verdict) -> bool:
+        is_failure = self.guard._is_final_failure(final_verdict)
+        last_idx = max(0, self.chunks_seen - 1)
+        _emit_stream_telemetry(
+            self.guard.gate,
+            full_text,
+            final_verdict,
+            guard_sink=self.guard.telemetry_sink,
+            aborted_mid_stream=False,
+            abort_chunk_index=last_idx if is_failure else None,
+            checks_executed=len(self.checks),
+        )
+        if not is_failure:
+            return False
+        self._commit_summary(
+            passed=False,
+            aborted=True,
+            aborted_mid_stream=False,
+            abort_chunk_index=last_idx,
+            final_verdict=final_verdict,
+        )
+        if self.guard.raise_on_abort:
+            raise StreamAbortedError(
+                final_verdict,
+                partial_text=full_text,
+                yielded_text="".join(self.yielded_pieces),
+                chunk_index=last_idx,
+                is_final=True,
+            )
+        return True
+
+    def finalize_passed(self, final_verdict: Verdict | None) -> None:
+        self._commit_summary(
+            passed=True,
+            aborted=False,
+            aborted_mid_stream=False,
+            abort_chunk_index=None,
+            final_verdict=final_verdict,
+        )
+
+
 class GuardedStream(Iterator[T_Chunk], Generic[T_Chunk]):
     """Synchronous guarded stream iterator carrying `.summary` and `.final_verdict`."""
 
@@ -227,6 +439,17 @@ class GuardedStream(Iterator[T_Chunk], Generic[T_Chunk]):
 
     def close(self) -> None:
         self._gen.close()
+
+    def __enter__(self) -> GuardedStream[T_Chunk]:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
 
 class AsyncGuardedStream(AsyncIterator[T_Chunk], Generic[T_Chunk]):
@@ -246,6 +469,17 @@ class AsyncGuardedStream(AsyncIterator[T_Chunk], Generic[T_Chunk]):
 
     async def aclose(self) -> None:
         await self._agen.aclose()
+
+    async def __aenter__(self) -> AsyncGuardedStream[T_Chunk]:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        await self.aclose()
 
 
 class StreamGuard:
@@ -373,9 +607,67 @@ class StreamGuard:
         self.max_buffer_chars = max_buffer_chars
         self.chunk_extractor = chunk_extractor
         self.telemetry_sink = resolved_sink
+        self._owns_sink: bool = isinstance(telemetry_sink, str) or hasattr(
+            telemetry_sink, "__fspath__"
+        )
+        self._closed: bool = False
 
         self._summary_lock = threading.Lock()
         self._last_summary: StreamGuardSummary | None = None
+
+    def close(self) -> None:
+        """Closes owned telemetry sink resources if constructed from a file path."""
+        if self._closed:
+            return
+        self._closed = True
+        if (
+            self._owns_sink
+            and self.telemetry_sink is not None
+            and not isinstance(self.telemetry_sink, bool)
+        ):
+            close_fn = getattr(self.telemetry_sink, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    async def aclose(self) -> None:
+        """Asynchronously closes owned telemetry sink resources if constructed from a file path."""
+        if self._closed:
+            return
+        self._closed = True
+        if (
+            self._owns_sink
+            and self.telemetry_sink is not None
+            and not isinstance(self.telemetry_sink, bool)
+        ):
+            aclose_fn = getattr(self.telemetry_sink, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
+                return
+            close_fn = getattr(self.telemetry_sink, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def __enter__(self) -> StreamGuard:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    async def __aenter__(self) -> StreamGuard:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        await self.aclose()
 
     @property
     def last_summary(self) -> StreamGuardSummary | None:
@@ -448,19 +740,7 @@ class StreamGuard:
         handle: GuardedStream[T_Chunk],
     ) -> Generator[T_Chunk, None, None]:
         iterator = iter(source)
-        accumulated: list[str] = []
-        yielded_pieces: list[str] = []
-        pending_chunks: list[tuple[T_Chunk, str]] = []
-        checks: list[StreamCheckRecord] = []
-
-        chars_seen = 0
-        chars_yielded = 0
-        chunks_seen = 0
-        chunks_yielded = 0
-        chars_at_last_check = 0
-        chunks_at_last_check = 0
-        fail_streak = 0
-        gate_latency_ms = 0.0
+        session: _StreamSession[T_Chunk] = _StreamSession(self, handle)
 
         def _close_upstream() -> None:
             if self.close_upstream_on_abort:
@@ -471,226 +751,55 @@ class StreamGuard:
 
         try:
             for chunk_idx, item in enumerate(iterator):
-                text = _extract_chunk_text(item, self.chunk_extractor)
-                chunks_seen += 1
-                if text:
-                    accumulated.append(text)
-                    chars_seen += len(text)
-
-                if chars_seen > self.max_buffer_chars:
+                text, overflowed = session.ingest(item)
+                if overflowed:
                     _close_upstream()
-                    partial = "".join(accumulated)
-                    yielded_str = "".join(yielded_pieces)
-                    ov_verdict = _overflow_verdict(self.gate.name, self.max_buffer_chars)
-                    summary = StreamGuardSummary(
-                        passed=False,
-                        aborted=True,
-                        aborted_mid_stream=True,
-                        abort_chunk_index=chunk_idx,
-                        total_chunks_seen=chunks_seen,
-                        chunks_yielded=chunks_yielded,
-                        chars_seen=chars_seen,
-                        chars_yielded=chars_yielded,
-                        checks_executed=len(checks),
-                        total_gate_latency_ms=gate_latency_ms,
-                        final_verdict=ov_verdict,
-                        checks=tuple(checks),
-                    )
-                    handle.summary = summary
-                    handle.final_verdict = ov_verdict
-                    self._record_summary(summary)
-                    if self.raise_on_abort:
-                        raise StreamAbortedError(
-                            ov_verdict,
-                            partial_text=partial,
-                            yielded_text=yielded_str,
-                            chunk_index=chunk_idx,
-                            is_final=False,
-                        )
+                    session.finalize_overflow(chunk_idx)
                     return
 
                 if self.delivery == "optimistic":
                     yield item
-                    chunks_yielded += 1
-                    if text:
-                        yielded_pieces.append(text)
-                        chars_yielded += len(text)
+                    session.record_yielded(text)
                 else:
-                    pending_chunks.append((item, text))
+                    session.buffer_chunk(item, text)
 
-                if self._should_check_now(
-                    chars_seen=chars_seen,
-                    chars_at_last_check=chars_at_last_check,
-                    chunk_count=chunks_seen,
-                    chunks_at_last_check=chunks_at_last_check,
-                    accumulated=accumulated,
-                ):
-                    prefix = "".join(accumulated)
+                if session.should_check_now():
+                    prefix = session.current_text()
                     verdict = self.gate.evaluate(
                         prefix, save_on_fail=False, _suppress_telemetry=True
                     )
-                    gate_latency_ms += verdict.total_latency_ms
-                    chars_at_last_check = chars_seen
-                    chunks_at_last_check = chunks_seen
-                    checks.append(
-                        StreamCheckRecord(
-                            chunk_index=chunk_idx,
-                            prefix_chars=chars_seen,
-                            is_final=False,
-                            verdict=verdict,
-                        )
-                    )
-
-                    if self._is_midstream_strike(verdict):
-                        fail_streak += 1
-                    else:
-                        fail_streak = 0
-
-                    if fail_streak >= self.consecutive_failures:
+                    if session.record_midstream_check(chunk_idx, verdict):
                         _close_upstream()
-                        _emit_stream_telemetry(
-                            self.gate,
-                            prefix,
-                            verdict,
-                            guard_sink=self.telemetry_sink,
-                            aborted_mid_stream=True,
-                            abort_chunk_index=chunk_idx,
-                            checks_executed=len(checks),
-                        )
-                        yielded_str = "".join(yielded_pieces)
-                        summary = StreamGuardSummary(
-                            passed=False,
-                            aborted=True,
-                            aborted_mid_stream=True,
-                            abort_chunk_index=chunk_idx,
-                            total_chunks_seen=chunks_seen,
-                            chunks_yielded=chunks_yielded,
-                            chars_seen=chars_seen,
-                            chars_yielded=chars_yielded,
-                            checks_executed=len(checks),
-                            total_gate_latency_ms=gate_latency_ms,
-                            final_verdict=verdict,
-                            checks=tuple(checks),
-                        )
-                        handle.summary = summary
-                        handle.final_verdict = verdict
-                        self._record_summary(summary)
-                        if self.raise_on_abort:
-                            raise StreamAbortedError(
-                                verdict,
-                                partial_text=prefix,
-                                yielded_text=yielded_str,
-                                chunk_index=chunk_idx,
-                                is_final=False,
-                            )
+                        session.finalize_midstream_abort(chunk_idx, prefix, verdict)
                         return
-
-                    if (
-                        self.delivery == "buffered"
-                        and verdict.passed
-                        and fail_streak == 0
-                        and pending_chunks
-                    ):
-                        for pend_item, pend_text in pending_chunks:
+                    if session.should_flush_buffered(verdict):
+                        for pend_item, pend_text in session.pop_pending_batch():
                             yield pend_item
-                            chunks_yielded += 1
-                            if pend_text:
-                                yielded_pieces.append(pend_text)
-                                chars_yielded += len(pend_text)
-                        pending_chunks.clear()
+                            session.record_yielded(pend_text)
 
-            # End of stream reached without mid-stream abort
-            full_text = "".join(accumulated)
+            full_text = session.current_text()
             final_verdict: Verdict | None = None
             if self.final_check:
-                if checks and chars_at_last_check == chars_seen:
-                    final_verdict = checks[-1].verdict
-                else:
+                if session.needs_final_eval():
                     final_verdict = self.gate.evaluate(
                         full_text, save_on_fail=False, _suppress_telemetry=True
                     )
-                    gate_latency_ms += final_verdict.total_latency_ms
-                    checks.append(
-                        StreamCheckRecord(
-                            chunk_index=max(0, chunks_seen - 1),
-                            prefix_chars=chars_seen,
-                            is_final=True,
-                            verdict=final_verdict,
-                        )
-                    )
-
-                _emit_stream_telemetry(
-                    self.gate,
-                    full_text,
-                    final_verdict,
-                    guard_sink=self.telemetry_sink,
-                    aborted_mid_stream=False,
-                    abort_chunk_index=max(0, chunks_seen - 1)
-                    if self._is_final_failure(final_verdict)
-                    else None,
-                    checks_executed=len(checks),
-                )
-
-                if self._is_final_failure(final_verdict):
-                    yielded_str = "".join(yielded_pieces)
-                    last_idx = max(0, chunks_seen - 1)
-                    summary = StreamGuardSummary(
-                        passed=False,
-                        aborted=True,
-                        aborted_mid_stream=False,
-                        abort_chunk_index=last_idx,
-                        total_chunks_seen=chunks_seen,
-                        chunks_yielded=chunks_yielded,
-                        chars_seen=chars_seen,
-                        chars_yielded=chars_yielded,
-                        checks_executed=len(checks),
-                        total_gate_latency_ms=gate_latency_ms,
-                        final_verdict=final_verdict,
-                        checks=tuple(checks),
-                    )
-                    handle.summary = summary
-                    handle.final_verdict = final_verdict
-                    self._record_summary(summary)
-                    if self.raise_on_abort:
-                        raise StreamAbortedError(
-                            final_verdict,
-                            partial_text=full_text,
-                            yielded_text=yielded_str,
-                            chunk_index=last_idx,
-                            is_final=True,
-                        )
+                    session.record_final_check(final_verdict)
+                else:
+                    final_verdict = session.checks[-1].verdict
+                if session.finalize_end_of_stream_check(full_text, final_verdict):
                     return
-            elif checks:
-                final_verdict = checks[-1].verdict
+            elif session.checks:
+                final_verdict = session.checks[-1].verdict
 
-            if self.delivery == "buffered" and pending_chunks:
-                for pend_item, pend_text in pending_chunks:
+            if self.delivery == "buffered" and session.pending_chunks:
+                for pend_item, pend_text in session.pop_pending_batch():
                     yield pend_item
-                    chunks_yielded += 1
-                    if pend_text:
-                        yielded_pieces.append(pend_text)
-                        chars_yielded += len(pend_text)
-                pending_chunks.clear()
+                    session.record_yielded(pend_text)
 
-            summary = StreamGuardSummary(
-                passed=True,
-                aborted=False,
-                aborted_mid_stream=False,
-                abort_chunk_index=None,
-                total_chunks_seen=chunks_seen,
-                chunks_yielded=chunks_yielded,
-                chars_seen=chars_seen,
-                chars_yielded=chars_yielded,
-                checks_executed=len(checks),
-                total_gate_latency_ms=gate_latency_ms,
-                final_verdict=final_verdict,
-                checks=tuple(checks),
-            )
-            handle.summary = summary
-            handle.final_verdict = final_verdict
-            self._record_summary(summary)
+            session.finalize_passed(final_verdict)
         finally:
-            pending_chunks.clear()
+            session.pending_chunks.clear()
 
     async def _iter_async(
         self,
@@ -698,19 +807,7 @@ class StreamGuard:
         handle: AsyncGuardedStream[T_Chunk],
     ) -> AsyncGenerator[T_Chunk, None]:
         aiterator = source.__aiter__()
-        accumulated: list[str] = []
-        yielded_pieces: list[str] = []
-        pending_chunks: list[tuple[T_Chunk, str]] = []
-        checks: list[StreamCheckRecord] = []
-
-        chars_seen = 0
-        chars_yielded = 0
-        chunks_seen = 0
-        chunks_yielded = 0
-        chars_at_last_check = 0
-        chunks_at_last_check = 0
-        fail_streak = 0
-        gate_latency_ms = 0.0
+        session: _StreamSession[T_Chunk] = _StreamSession(self, handle)
 
         async def _aclose_upstream() -> None:
             if self.close_upstream_on_abort:
@@ -727,225 +824,55 @@ class StreamGuard:
                 except StopAsyncIteration:
                     break
                 chunk_idx += 1
-                text = _extract_chunk_text(item, self.chunk_extractor)
-                chunks_seen += 1
-                if text:
-                    accumulated.append(text)
-                    chars_seen += len(text)
-
-                if chars_seen > self.max_buffer_chars:
+                text, overflowed = session.ingest(item)
+                if overflowed:
                     await _aclose_upstream()
-                    partial = "".join(accumulated)
-                    yielded_str = "".join(yielded_pieces)
-                    ov_verdict = _overflow_verdict(self.gate.name, self.max_buffer_chars)
-                    summary = StreamGuardSummary(
-                        passed=False,
-                        aborted=True,
-                        aborted_mid_stream=True,
-                        abort_chunk_index=chunk_idx,
-                        total_chunks_seen=chunks_seen,
-                        chunks_yielded=chunks_yielded,
-                        chars_seen=chars_seen,
-                        chars_yielded=chars_yielded,
-                        checks_executed=len(checks),
-                        total_gate_latency_ms=gate_latency_ms,
-                        final_verdict=ov_verdict,
-                        checks=tuple(checks),
-                    )
-                    handle.summary = summary
-                    handle.final_verdict = ov_verdict
-                    self._record_summary(summary)
-                    if self.raise_on_abort:
-                        raise StreamAbortedError(
-                            ov_verdict,
-                            partial_text=partial,
-                            yielded_text=yielded_str,
-                            chunk_index=chunk_idx,
-                            is_final=False,
-                        )
+                    session.finalize_overflow(chunk_idx)
                     return
 
                 if self.delivery == "optimistic":
                     yield item
-                    chunks_yielded += 1
-                    if text:
-                        yielded_pieces.append(text)
-                        chars_yielded += len(text)
+                    session.record_yielded(text)
                 else:
-                    pending_chunks.append((item, text))
+                    session.buffer_chunk(item, text)
 
-                if self._should_check_now(
-                    chars_seen=chars_seen,
-                    chars_at_last_check=chars_at_last_check,
-                    chunk_count=chunks_seen,
-                    chunks_at_last_check=chunks_at_last_check,
-                    accumulated=accumulated,
-                ):
-                    prefix = "".join(accumulated)
+                if session.should_check_now():
+                    prefix = session.current_text()
                     verdict = await self.gate.aevaluate(
                         prefix, save_on_fail=False, _suppress_telemetry=True
                     )
-                    gate_latency_ms += verdict.total_latency_ms
-                    chars_at_last_check = chars_seen
-                    chunks_at_last_check = chunks_seen
-                    checks.append(
-                        StreamCheckRecord(
-                            chunk_index=chunk_idx,
-                            prefix_chars=chars_seen,
-                            is_final=False,
-                            verdict=verdict,
-                        )
-                    )
-
-                    if self._is_midstream_strike(verdict):
-                        fail_streak += 1
-                    else:
-                        fail_streak = 0
-
-                    if fail_streak >= self.consecutive_failures:
+                    if session.record_midstream_check(chunk_idx, verdict):
                         await _aclose_upstream()
-                        _emit_stream_telemetry(
-                            self.gate,
-                            prefix,
-                            verdict,
-                            guard_sink=self.telemetry_sink,
-                            aborted_mid_stream=True,
-                            abort_chunk_index=chunk_idx,
-                            checks_executed=len(checks),
-                        )
-                        yielded_str = "".join(yielded_pieces)
-                        summary = StreamGuardSummary(
-                            passed=False,
-                            aborted=True,
-                            aborted_mid_stream=True,
-                            abort_chunk_index=chunk_idx,
-                            total_chunks_seen=chunks_seen,
-                            chunks_yielded=chunks_yielded,
-                            chars_seen=chars_seen,
-                            chars_yielded=chars_yielded,
-                            checks_executed=len(checks),
-                            total_gate_latency_ms=gate_latency_ms,
-                            final_verdict=verdict,
-                            checks=tuple(checks),
-                        )
-                        handle.summary = summary
-                        handle.final_verdict = verdict
-                        self._record_summary(summary)
-                        if self.raise_on_abort:
-                            raise StreamAbortedError(
-                                verdict,
-                                partial_text=prefix,
-                                yielded_text=yielded_str,
-                                chunk_index=chunk_idx,
-                                is_final=False,
-                            )
+                        session.finalize_midstream_abort(chunk_idx, prefix, verdict)
                         return
-
-                    if (
-                        self.delivery == "buffered"
-                        and verdict.passed
-                        and fail_streak == 0
-                        and pending_chunks
-                    ):
-                        for pend_item, pend_text in pending_chunks:
+                    if session.should_flush_buffered(verdict):
+                        for pend_item, pend_text in session.pop_pending_batch():
                             yield pend_item
-                            chunks_yielded += 1
-                            if pend_text:
-                                yielded_pieces.append(pend_text)
-                                chars_yielded += len(pend_text)
-                        pending_chunks.clear()
+                            session.record_yielded(pend_text)
 
-            full_text = "".join(accumulated)
+            full_text = session.current_text()
             final_verdict: Verdict | None = None
             if self.final_check:
-                if checks and chars_at_last_check == chars_seen:
-                    final_verdict = checks[-1].verdict
-                else:
+                if session.needs_final_eval():
                     final_verdict = await self.gate.aevaluate(
                         full_text, save_on_fail=False, _suppress_telemetry=True
                     )
-                    gate_latency_ms += final_verdict.total_latency_ms
-                    checks.append(
-                        StreamCheckRecord(
-                            chunk_index=max(0, chunks_seen - 1),
-                            prefix_chars=chars_seen,
-                            is_final=True,
-                            verdict=final_verdict,
-                        )
-                    )
-
-                _emit_stream_telemetry(
-                    self.gate,
-                    full_text,
-                    final_verdict,
-                    guard_sink=self.telemetry_sink,
-                    aborted_mid_stream=False,
-                    abort_chunk_index=max(0, chunks_seen - 1)
-                    if self._is_final_failure(final_verdict)
-                    else None,
-                    checks_executed=len(checks),
-                )
-
-                if self._is_final_failure(final_verdict):
-                    yielded_str = "".join(yielded_pieces)
-                    last_idx = max(0, chunks_seen - 1)
-                    summary = StreamGuardSummary(
-                        passed=False,
-                        aborted=True,
-                        aborted_mid_stream=False,
-                        abort_chunk_index=last_idx,
-                        total_chunks_seen=chunks_seen,
-                        chunks_yielded=chunks_yielded,
-                        chars_seen=chars_seen,
-                        chars_yielded=chars_yielded,
-                        checks_executed=len(checks),
-                        total_gate_latency_ms=gate_latency_ms,
-                        final_verdict=final_verdict,
-                        checks=tuple(checks),
-                    )
-                    handle.summary = summary
-                    handle.final_verdict = final_verdict
-                    self._record_summary(summary)
-                    if self.raise_on_abort:
-                        raise StreamAbortedError(
-                            final_verdict,
-                            partial_text=full_text,
-                            yielded_text=yielded_str,
-                            chunk_index=last_idx,
-                            is_final=True,
-                        )
+                    session.record_final_check(final_verdict)
+                else:
+                    final_verdict = session.checks[-1].verdict
+                if session.finalize_end_of_stream_check(full_text, final_verdict):
                     return
-            elif checks:
-                final_verdict = checks[-1].verdict
+            elif session.checks:
+                final_verdict = session.checks[-1].verdict
 
-            if self.delivery == "buffered" and pending_chunks:
-                for pend_item, pend_text in pending_chunks:
+            if self.delivery == "buffered" and session.pending_chunks:
+                for pend_item, pend_text in session.pop_pending_batch():
                     yield pend_item
-                    chunks_yielded += 1
-                    if pend_text:
-                        yielded_pieces.append(pend_text)
-                        chars_yielded += len(pend_text)
-                pending_chunks.clear()
+                    session.record_yielded(pend_text)
 
-            summary = StreamGuardSummary(
-                passed=True,
-                aborted=False,
-                aborted_mid_stream=False,
-                abort_chunk_index=None,
-                total_chunks_seen=chunks_seen,
-                chunks_yielded=chunks_yielded,
-                chars_seen=chars_seen,
-                chars_yielded=chars_yielded,
-                checks_executed=len(checks),
-                total_gate_latency_ms=gate_latency_ms,
-                final_verdict=final_verdict,
-                checks=tuple(checks),
-            )
-            handle.summary = summary
-            handle.final_verdict = final_verdict
-            self._record_summary(summary)
+            session.finalize_passed(final_verdict)
         finally:
-            pending_chunks.clear()
+            session.pending_chunks.clear()
 
 
 def guard_stream(

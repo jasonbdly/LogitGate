@@ -60,7 +60,7 @@ flowchart TD
 
 ### Tier A: Compile a Portable Weight-Free Bundle (Zero LLM Calls)
 
-Tier A compiles both a model-agnostic `DistilledAnchorBank` and a student-calibrated 5-feature Newton-Raphson `LogitMetaCalibrator` (plus conformal `CalibrationProfile`) directly from production `DistillationSink` JSONL logs (`telemetry=...`) with `0` extra LLM calls in under 20 ms on CPU, or fits against a student `backend=...` on a labeled split (`dataset=...`):
+Tier A compiles both a model-agnostic `DistilledAnchorBank` and a student-calibrated 5-feature Newton-Raphson `LogitMetaCalibrator` (plus conformal `CalibrationProfile`) directly from production `DistillationSink` JSONL logs (`telemetry=...`) with `0` extra LLM calls in under 20 ms on CPU, or fits against a student `backend=...` on a labeled split (`dataset=...`). Both sync `compile_distillation_bundle(...)` and async `acompile_distillation_bundle(..., max_concurrency=8)` expose identical 1-to-1 signatures and behavior:
 
 ```python
 from pathlib import Path
@@ -217,9 +217,9 @@ The default configuration targets `target_modules="all-linear"`. This dynamicall
 - **Gemma 2 / 4**: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`.
 - **Mistral**: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`.
 
-### 3. Multi-Runtime Deployment Manifests
+### 3. Single-Pass Post-LoRA Calibration & Multi-Runtime Deployment Manifests
 
-`emit_deployment_manifests` produces ready-to-deploy configurations for Ollama, vLLM, and llama.cpp:
+After training finishes (when at least 10 calibration items are available), `train_distillation_lora` runs a **single** forward/reverse inference pass over the adapter to fit both `LogitMetaCalibrator` and `CalibrationProfile` together, saving `distillation_bundle.json` and `calibration_profile.json` alongside the adapter. `emit_deployment_manifests` then returns a typed `DeploymentArtifacts` mapping (`ollama_modelfile_path`, `vllm_launch_script_path`, `llamacpp_launch_script_path`, `vllm_cli_args`, `llamacpp_cli_args`) and writes ready-to-deploy configurations for Ollama, vLLM, and llama.cpp (while `LoRADistillManifest.load()` validates persisted manifests strictly and raises `ConfigurationError` on invalid or malformed files):
 
 #### A. Ollama (`Modelfile.ollama`)
 ```dockerfile

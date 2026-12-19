@@ -29,6 +29,7 @@ import httpx
 import pytest
 
 from logitgate import configure, reset_config
+from logitgate._io import atomic_write_text_nofollow as _atomic_write_text
 from logitgate.backends.base import (
     LogitBackend,
     StubBackend,
@@ -79,9 +80,6 @@ from logitgate.gates.base import (
 from logitgate.gates.best_of_n import (
     BestOfNGate as SubmoduleBestOfNGate,
 )
-from logitgate.gates.best_of_n import (
-    _resolve_logit_backend as _resolve_bon_backend,
-)
 from logitgate.gates.choice_gate import (
     ChoiceGate,
 )
@@ -105,7 +103,6 @@ from logitgate.integrations.pytest_plugin import check
 from logitgate.models import DecisionStatus, LayerTrace, Verdict
 from logitgate.snapshot import (
     VerdictSnapshot,
-    _atomic_write_text,
     persist_failure_snapshot,
     reset_snapshot_notices,
 )
@@ -888,11 +885,11 @@ def test_gate_owned_resources_closed_and_idempotent() -> None:
     assert cas_b is not None
     with patch.object(cas_b, "close", wraps=cas_b.close) as mock_close_cas:
         with cas:
-            assert not getattr(cas, "_closed", False)
-        assert getattr(cas, "_closed", False) is True
+            assert not getattr(cas, "_is_closed", False)
+        assert getattr(cas, "_is_closed", False) is True
         assert mock_close_cas.call_count >= 1
         cas.close()
-        assert getattr(cas, "_closed", False) is True
+        assert getattr(cas, "_is_closed", False) is True
 
 
 async def test_gate_owned_resources_aclose_and_idempotent() -> None:
@@ -1142,7 +1139,7 @@ def test_check_decorator_parity_features() -> None:
     def func_choice_fail() -> str:
         return "sample output"
 
-    with pytest.raises(AssertionError, match="ChoiceGate selected 'A', not in pass_choices"):
+    with pytest.raises(AssertionError, match=r"ChoiceGate selected 'A'.*not in pass_choices"):
         func_choice_fail()
 
     # 2. score_range + score_threshold
@@ -1171,11 +1168,11 @@ def test_check_decorator_parity_features() -> None:
 
     func_agg_all()
 
-    # 4. calibration_profile and distillation_bundle
+    # 4. profile and distillation_bundle
     profile = CalibrationProfile(model="m")
     bundle = DistillationBundle(profile=profile)
 
-    @check("Is valid", backend="stub://", calibration_profile=profile, distillation_bundle=bundle)
+    @check("Is valid", backend="stub://", profile=profile, distillation_bundle=bundle)
     def func_bundle() -> str:
         return "hello"
 
@@ -1601,7 +1598,7 @@ def test_eval_cmd_multirubric_aggregation_and_cache() -> None:
     # One ambiguous, one fail
     with patch.object(
         CliMultiRubricGate,
-        "evaluate_each",
+        "_evaluate_each_resolved",
         return_value=[
             Verdict(status=DecisionStatus.AMBIGUOUS, passed=False, probability=0.5, triggered_layer="g1", total_latency_ms=1.0),
             Verdict(status=DecisionStatus.FAILED, passed=False, probability=0.1, triggered_layer="g2", total_latency_ms=1.0),
@@ -1613,7 +1610,7 @@ def test_eval_cmd_multirubric_aggregation_and_cache() -> None:
     # One pass
     with patch.object(
         CliMultiRubricGate,
-        "evaluate_each",
+        "_evaluate_each_resolved",
         return_value=[
             Verdict(status=DecisionStatus.PASSED, passed=True, probability=0.9, triggered_layer="g1", total_latency_ms=1.0),
             Verdict(status=DecisionStatus.FAILED, passed=False, probability=0.1, triggered_layer="g2", total_latency_ms=1.0),
@@ -1633,7 +1630,7 @@ def test_eval_cmd_multirubric_aggregation_and_cache() -> None:
     # mean >= pass_threshold
     with patch.object(
         CliMultiRubricGate,
-        "evaluate_each",
+        "_evaluate_each_resolved",
         return_value=[
             Verdict(status=DecisionStatus.PASSED, passed=True, probability=0.85, triggered_layer="g1", total_latency_ms=1.0),
             Verdict(status=DecisionStatus.PASSED, passed=True, probability=0.95, triggered_layer="g2", total_latency_ms=1.0),
@@ -1645,7 +1642,7 @@ def test_eval_cmd_multirubric_aggregation_and_cache() -> None:
     # mean <= fail_threshold
     with patch.object(
         CliMultiRubricGate,
-        "evaluate_each",
+        "_evaluate_each_resolved",
         return_value=[
             Verdict(status=DecisionStatus.FAILED, passed=False, probability=0.1, triggered_layer="g1", total_latency_ms=1.0),
             Verdict(status=DecisionStatus.FAILED, passed=False, probability=0.15, triggered_layer="g2", total_latency_ms=1.0),
@@ -1657,7 +1654,7 @@ def test_eval_cmd_multirubric_aggregation_and_cache() -> None:
     # mean between fail_threshold and pass_threshold
     with patch.object(
         CliMultiRubricGate,
-        "evaluate_each",
+        "_evaluate_each_resolved",
         return_value=[
             Verdict(status=DecisionStatus.AMBIGUOUS, passed=False, probability=0.5, triggered_layer="g1", total_latency_ms=1.0),
             Verdict(status=DecisionStatus.AMBIGUOUS, passed=False, probability=0.5, triggered_layer="g2", total_latency_ms=1.0),
@@ -1667,13 +1664,12 @@ def test_eval_cmd_multirubric_aggregation_and_cache() -> None:
         assert v_mean_ambig.status == DecisionStatus.AMBIGUOUS
 
     # 4. Unknown aggregation strategy raises ConfigurationError
-    gate_bad = CliMultiRubricGate(
-        rubrics=["r1", "r2"],
-        aggregation="unsupported_strat",
-        backend=StubBackend(default_prob=0.95),
-    )
-    with pytest.raises(ConfigurationError, match="Unknown aggregation strategy"):
-        gate_bad.evaluate("cand")
+    with pytest.raises(ConfigurationError, match="aggregation"):
+        CliMultiRubricGate(
+            rubrics=["r1", "r2"],
+            aggregation="unsupported_strat",  # type: ignore[arg-type]
+            backend=StubBackend(default_prob=0.95),
+        )
 
     # 5. Cache hit branch
     cached_verdict = Verdict(status=DecisionStatus.PASSED, passed=True, probability=0.9, triggered_layer="HitGate", total_latency_ms=1.0)
@@ -1684,40 +1680,38 @@ def test_eval_cmd_multirubric_aggregation_and_cache() -> None:
 
 
 def test_eval_cmd_choicegate_pass_choices() -> None:
-    # 1. Choice not in pass_choices
-    gate_choice = CliChoiceGate(
+    # 1. Choice not in pass_choices (backend strongly prefers B)
+    b_select_b = StubBackend(
+        forward_top_logprobs=[{"token": "B", "logprob": -0.01}, {"token": "A", "logprob": -5.0}],
+        reverse_top_logprobs=[{"token": "A", "logprob": -0.01}, {"token": "B", "logprob": -5.0}],
+    )
+    gate_choice_fail = CliChoiceGate(
         question="Select option",
         options={"A": "Alpha", "B": "Beta"},
         pass_choices=["A"],
-        backend=StubBackend(),
+        backend=b_select_b,
+        logit_temperature=1.0,
     )
-    mock_base_verdict_fail = Verdict(
-        status=DecisionStatus.PASSED,
-        passed=True,
-        probability=0.95,
-        triggered_layer="ChoiceGate",
-        choice="B",
-        total_latency_ms=1.0,
-    )
-    with patch.object(ChoiceGate, "evaluate", return_value=mock_base_verdict_fail):
-        v = gate_choice.evaluate("cand")
-        assert v.passed is False
-        assert v.status == DecisionStatus.FAILED
-        assert "Choice 'B' not in expected pass choices ['A']" in (v.reason or "")
+    v = gate_choice_fail.evaluate("cand")
+    assert v.passed is False
+    assert v.status == DecisionStatus.FAILED
+    assert "not in pass_choices=['A']" in (v.reason or "")
 
-    # 2. Choice is in pass_choices
-    mock_base_verdict_pass = Verdict(
-        status=DecisionStatus.PASSED,
-        passed=True,
-        probability=0.95,
-        triggered_layer="ChoiceGate",
-        choice="A",
-        total_latency_ms=1.0,
+    # 2. Choice is in pass_choices (backend strongly prefers A)
+    b_select_a = StubBackend(
+        forward_top_logprobs=[{"token": "A", "logprob": -0.01}, {"token": "B", "logprob": -5.0}],
+        reverse_top_logprobs=[{"token": "B", "logprob": -0.01}, {"token": "A", "logprob": -5.0}],
     )
-    with patch.object(ChoiceGate, "evaluate", return_value=mock_base_verdict_pass):
-        v_ok = gate_choice.evaluate("cand")
-        assert v_ok.passed is True
-        assert v_ok.status == DecisionStatus.PASSED
+    gate_choice_pass = CliChoiceGate(
+        question="Select option",
+        options={"A": "Alpha", "B": "Beta"},
+        pass_choices=["A"],
+        backend=b_select_a,
+        logit_temperature=1.0,
+    )
+    v_ok = gate_choice_pass.evaluate("cand")
+    assert v_ok.passed is True
+    assert v_ok.status == DecisionStatus.PASSED
 
 
 def test_eval_cmd_cli_validation_and_errors(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
@@ -2028,12 +2022,16 @@ def test_verdict_snapshot_branches_and_replay(tmp_path: Path, capsys: pytest.Cap
     # 2. _atomic_write_text symlink TOCTOU check and fd_owned branches
     p_text = tmp_path / "atomic_text.json"
     with (
-        patch.object(Path, "is_symlink", side_effect=[False, False, True]),
-        pytest.raises(ConfigurationError, match="Refusing to overwrite symlink VerdictSnapshot"),
+        patch("logitgate._io.assert_no_symlink_ancestors"),
+        patch.object(Path, "is_symlink", return_value=True),
+        pytest.raises(ConfigurationError, match="Refusing to overwrite symlinked"),
     ):
         _atomic_write_text(p_text, '{"hello": "world"}')
 
-    with patch("os.fdopen", side_effect=OSError("fdopen failed")), pytest.raises(OSError, match="fdopen failed"):
+    with (
+        patch("os.fdopen", side_effect=OSError("fdopen failed")),
+        pytest.raises(ConfigurationError, match="fdopen failed"),
+    ):
         _atomic_write_text(p_text, '{"hello": "world"}')
 
     # 3. reset_snapshot_notices when pytest_plugin is None or _CHECK_SNAPSHOT_PATHS is not a list
@@ -2065,39 +2063,39 @@ def test_verdict_snapshot_branches_and_replay(tmp_path: Path, capsys: pytest.Cap
     )
 
     # ScoreGate with profile path
-    gate_score, _ = snap._build_replay_gate(
+    gate_score = snap._build_replay_gate(
         {"gate_type": "ScoreGate", "profile": str(prof_file)},
         effective_backend="stub://default",
         effective_model="stub",
-    )
+    ).gate
     assert gate_score.name == "ScoreGate"
 
     # ChoiceGate with profile path
-    gate_choice, _ = snap._build_replay_gate(
+    gate_choice = snap._build_replay_gate(
         {"gate_type": "ChoiceGate", "options": {"A": "Yes", "B": "No"}, "profile": str(prof_file)},
         effective_backend="stub://default",
         effective_model="stub",
-    )
+    ).gate
     assert gate_choice.name == "ChoiceGate"
 
     # RankGate replay
-    gate_rank, _ = snap._build_replay_gate(
+    gate_rank = snap._build_replay_gate(
         {"gate_type": "RankGate"},
         effective_backend="stub://default",
         effective_model="stub",
-    )
+    ).gate
     assert gate_rank.name == "RankGate"
 
     # MultiRubricGate with bundle path
-    gate_multi, _ = snap._build_replay_gate(
+    gate_multi = snap._build_replay_gate(
         {
-            "gate_type": "LogitGate",
+            "gate_type": "MultiRubricGate",
             "rubrics": ["r1", "r2"],
             "distillation_bundle": str(bundle_file),
         },
         effective_backend="stub://default",
         effective_model="stub",
-    )
+    ).gate
     assert gate_multi.name == "MultiRubricGate"
 
     class _MockReplayChild(BaseGate):
@@ -2108,46 +2106,48 @@ def test_verdict_snapshot_branches_and_replay(tmp_path: Path, capsys: pytest.Cap
         def evaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
             return Verdict(status=DecisionStatus.PASSED, passed=True, total_latency_ms=1.0, triggered_layer=self.name)
 
-    # 6. BestOfNGate replay with child having _replay_extra_backends
+    # 6. BestOfNGate replay with child owning extra backends via _ReplayHandle
+    from logitgate.snapshot import _ReplayHandle
+
     mock_extra_b = MagicMock()
     mock_child = _MockReplayChild(extra_backends=[mock_extra_b])
     real_build = snap._build_replay_gate
     call_count_bon = 0
 
-    def _mock_build_bon(*args: Any, **kwargs: Any) -> tuple[Any, bool]:
+    def _mock_build_bon(*args: Any, **kwargs: Any) -> _ReplayHandle:
         nonlocal call_count_bon
         call_count_bon += 1
         if call_count_bon == 1:
             return real_build(*args, **kwargs)
-        return (mock_child, True)
+        return _ReplayHandle(gate=mock_child, owned_backends=(mock_extra_b,))
 
     with patch.object(snap, "_build_replay_gate", side_effect=_mock_build_bon):
-        bon_gate, _ = snap._build_replay_gate(
+        bon_handle = snap._build_replay_gate(
             {"gate_type": "BestOfNGate", "pre_gate_config": {"gate_type": "ScoreGate"}},
             effective_backend="stub://default",
             effective_model="stub",
         )
-        assert mock_extra_b in bon_gate._replay_extra_backends
+        assert mock_extra_b in bon_handle.owned_backends
 
-    # 7. Cascade replay with child having _replay_extra_backends
+    # 7. Cascade replay with child owning extra backends via _ReplayHandle
     mock_c_extra_b = MagicMock()
     mock_c_child = _MockReplayChild(extra_backends=[mock_c_extra_b])
     call_count_casc = 0
 
-    def _mock_build_casc(*args: Any, **kwargs: Any) -> tuple[Any, bool]:
+    def _mock_build_casc(*args: Any, **kwargs: Any) -> _ReplayHandle:
         nonlocal call_count_casc
         call_count_casc += 1
         if call_count_casc == 1:
             return real_build(*args, **kwargs)
-        return (mock_c_child, True)
+        return _ReplayHandle(gate=mock_c_child, owned_backends=(mock_c_extra_b,))
 
     with patch.object(snap, "_build_replay_gate", side_effect=_mock_build_casc):
-        casc_gate, _ = snap._build_replay_gate(
+        casc_handle = snap._build_replay_gate(
             {"gate_type": "Cascade", "layers": [{"gate_type": "LogitGate"}]},
             effective_backend="stub://default",
             effective_model="stub",
         )
-        assert mock_c_extra_b in casc_gate._replay_extra_backends
+        assert mock_c_extra_b in casc_handle.owned_backends
 
     # 8. Cascade replay with invalid empty/non-dict layers
     with pytest.raises(ValueError, match="Cascade snapshot 'layers' contains no valid gate configs"):
@@ -2164,13 +2164,13 @@ def test_verdict_snapshot_branches_and_replay(tmp_path: Path, capsys: pytest.Cap
 
     call_count_err = 0
 
-    def _mock_build_step(*args: Any, **kwargs: Any) -> tuple[Any, bool]:
+    def _mock_build_step(*args: Any, **kwargs: Any) -> _ReplayHandle:
         nonlocal call_count_err
         call_count_err += 1
         if call_count_err == 1:
             return real_build(*args, **kwargs)
         if call_count_err == 2:
-            return (first_child, True)
+            return _ReplayHandle(gate=first_child, owned_backends=(first_child_backend,))
         raise RuntimeError("Second child failed")
 
     with patch.object(snap, "_build_replay_gate", side_effect=_mock_build_step):
@@ -2208,7 +2208,11 @@ def test_verdict_snapshot_branches_and_replay(tmp_path: Path, capsys: pytest.Cap
         )
 
     mock_rep_gate.aevaluate = _mock_aeval
-    with patch.object(snap, "_build_replay_gate", return_value=(mock_rep_gate, True)):
+    with patch.object(
+        snap,
+        "_build_replay_gate",
+        return_value=_ReplayHandle(gate=mock_rep_gate, owned_backends=(mock_rep_backend,)),
+    ):
         snap.replay()
         asyncio.run(snap.areplay())
 
@@ -2240,7 +2244,7 @@ def test_cascade_lifecycle_and_batch_branches(tmp_path: Path) -> None:
     assert "Cascade([" in repr(casc)
 
     # 1. evaluate_batch
-    with pytest.raises(ConfigurationError, match="Invalid on_error"):
+    with pytest.raises(ConfigurationError, match="on_error must be one of"):
         casc.evaluate_batch(["test"], on_error="invalid")  # type: ignore[arg-type]
 
     with patch.object(casc, "evaluate", side_effect=ValueError("failing eval")):
@@ -2262,7 +2266,7 @@ def test_cascade_lifecycle_and_batch_branches(tmp_path: Path) -> None:
         casc.evaluate_batch(["test"], on_error="abstain")
 
     # 2. aevaluate_batch
-    with pytest.raises(ConfigurationError, match="Invalid on_error"):
+    with pytest.raises(ConfigurationError, match="on_error must be one of"):
         asyncio.run(casc.aevaluate_batch(["test"], on_error="invalid"))  # type: ignore[arg-type]
 
     with pytest.raises(ConfigurationError, match="max_concurrency must be an integer >= 1"):
@@ -2300,7 +2304,7 @@ def test_cascade_lifecycle_and_batch_branches(tmp_path: Path) -> None:
             pass
 
         mock_s.aclose = _s_aclose
-        c._owns_telemetry_sink = True
+        c._owns_sink = True
         c.telemetry_sink = mock_s
 
         mock_g = MagicMock()
@@ -2309,31 +2313,30 @@ def test_cascade_lifecycle_and_batch_branches(tmp_path: Path) -> None:
             pass
 
         mock_g.aclose = _g_aclose
+        c._owns_gates = True
         c.gates = [mock_g]
-
-        mock_extra = MagicMock()
-
-        async def _extra_aclose() -> None:
-            pass
-
-        mock_extra.aclose = _extra_aclose
-        c._replay_extra_backends = [mock_extra]
 
         await c.aclose()
 
         c2 = Cascade([gate1])
         c2._owns_cache = True
         c2.cache = MagicMock(spec=["close"])
-        c2._owns_telemetry_sink = True
+        c2._owns_sink = True
         c2.telemetry_sink = MagicMock(spec=["close"])
         c2_child = MagicMock(spec=["close"])
+        c2._owns_gates = True
         c2.gates = [c2_child]
-        c2_extra = MagicMock(spec=["close"])
-        c2._replay_extra_backends = [c2_extra]
 
         await c2.aclose()
         c2_child.close.assert_called_once()
-        c2_extra.close.assert_called_once()
+
+        # Caller-injected gates (_owns_gates=False) are NOT closed
+        c3 = Cascade([gate1])
+        c3_child = MagicMock(spec=["close"])
+        c3.gates = [c3_child]
+        assert c3._owns_gates is False
+        await c3.aclose()
+        c3_child.close.assert_not_called()
 
     asyncio.run(_run_aclose_test())
 
@@ -2346,7 +2349,7 @@ def test_cascade_lifecycle_and_batch_branches(tmp_path: Path) -> None:
     c_sync = Cascade([gate1])
     c_sync._owns_cache = True
     c_sync.cache = MagicMock(spec=["close"])
-    c_sync._owns_telemetry_sink = True
+    c_sync._owns_sink = True
     c_sync.telemetry_sink = MagicMock(spec=["close"])
     extra_b = MagicMock(spec=["close"])
     c_sync._replay_extra_backends = [extra_b]
@@ -2354,13 +2357,13 @@ def test_cascade_lifecycle_and_batch_branches(tmp_path: Path) -> None:
     extra_b.close.assert_called_once()
 
     # 4. Constructor prior_weight validations
-    with pytest.raises(ConfigurationError, match="prior_weight must be between 0.0 and 1.0"):
+    with pytest.raises(ConfigurationError, match="prior_weight must be a finite float"):
         Cascade([gate1], prior_weight=True)
 
-    with pytest.raises(ConfigurationError, match="prior_weight must be a float between 0.0 and 1.0"):
+    with pytest.raises(ConfigurationError, match="prior_weight must be a finite float"):
         Cascade([gate1], prior_weight="not_a_float")  # type: ignore[arg-type]
 
-    with pytest.raises(ConfigurationError, match="prior_weight must be between 0.0 and 1.0"):
+    with pytest.raises(ConfigurationError, match=r"prior_weight must be in \[0\.0, 1\.0\]"):
         Cascade([gate1], prior_weight=1.5)
 
     # 5. Constructor cache resolution failure closes owned sink
@@ -2402,7 +2405,7 @@ def test_cascade_lifecycle_and_batch_branches(tmp_path: Path) -> None:
         def replay_config(self) -> dict[str, Any] | None:
             return None
 
-    casc_no_replay = Cascade([_MockPlainGate(), _MockJudgeGate()], save_failures=True)
+    casc_no_replay = Cascade([_MockPlainGate(), _MockJudgeGate()], save_on_fail=True)
     v_snap = Verdict(status=DecisionStatus.FAILED, passed=False, triggered_layer="GenerativeJudge", total_latency_ms=1.0)
     with patch("logitgate.cascade.persist_failure_snapshot") as mock_snap_call:
         casc_no_replay._persist_failure(v_snap, "candidate", "rubric", {})
@@ -2479,43 +2482,43 @@ def test_cascade_lifecycle_and_batch_branches(tmp_path: Path) -> None:
 def test_logit_gate_batch_and_calibration_branches() -> None:
     gate = LogitGate(rubric="is quality", backend=StubBackend(default_prob=0.95))
 
-    # 1. evaluate_batch
+    # 1. evaluate_batch (BaseGate LSP: Sequence[Any]) & evaluate_rubrics
     with pytest.raises(ConfigurationError, match="on_error must be one of"):
-        gate.evaluate_batch(candidate="test", on_error="invalid")  # type: ignore[arg-type]
+        gate.evaluate_batch(["test"], on_error="invalid")  # type: ignore[arg-type]
 
-    assert gate.evaluate_batch(candidate=None, candidates=None) == []
+    assert gate.evaluate_batch([]) == []
 
-    v_list = gate.evaluate_batch(candidate="single candidate")
+    v_list = gate.evaluate_batch(["single candidate"])
     assert len(v_list) == 1
     assert v_list[0].status == DecisionStatus.PASSED
 
     with patch.object(gate, "_query", side_effect=RuntimeError("query error")):
-        v_rub_abs = gate.evaluate_batch(candidate="test", rubrics=["r1", "r2"], on_error="abstain")
+        v_rub_abs = gate.evaluate_rubrics("test", ["r1", "r2"], on_error="abstain")
         assert len(v_rub_abs) == 2
         assert all(v.status == DecisionStatus.AMBIGUOUS for v in v_rub_abs)
 
-        v_rub_fail = gate.evaluate_batch(candidate="test", rubrics=["r1", "r2"], on_error="fail")
+        v_rub_fail = gate.evaluate_rubrics("test", ["r1", "r2"], on_error="fail")
         assert len(v_rub_fail) == 2
         assert all(v.status == DecisionStatus.FAILED for v in v_rub_fail)
 
-    # 2. aevaluate_batch
+    # 2. aevaluate_batch (BaseGate LSP) & aevaluate_rubrics
     with pytest.raises(ConfigurationError, match="on_error must be one of"):
-        asyncio.run(gate.aevaluate_batch(candidate="test", on_error="invalid"))  # type: ignore[arg-type]
+        asyncio.run(gate.aevaluate_batch(["test"], on_error="invalid"))  # type: ignore[arg-type]
 
     with pytest.raises(ConfigurationError, match="max_concurrency must be an integer >= 1"):
-        asyncio.run(gate.aevaluate_batch(candidate="test", max_concurrency=0))
+        asyncio.run(gate.aevaluate_batch(["test"], max_concurrency=0))
 
-    assert asyncio.run(gate.aevaluate_batch(candidate=None, candidates=None)) == []
-    v_async_single = asyncio.run(gate.aevaluate_batch(candidate="single async"))
+    assert asyncio.run(gate.aevaluate_batch([])) == []
+    v_async_single = asyncio.run(gate.aevaluate_batch(["single async"]))
     assert len(v_async_single) == 1
     assert v_async_single[0].status == DecisionStatus.PASSED
 
     with patch.object(gate, "_aquery_pair", side_effect=RuntimeError("async pair error")):
-        v_async_abs = asyncio.run(gate.aevaluate_batch(candidate="test", rubrics=["r1", "r2"], on_error="abstain"))
+        v_async_abs = asyncio.run(gate.aevaluate_rubrics("test", ["r1", "r2"], on_error="abstain"))
         assert len(v_async_abs) == 2
         assert all(v.status == DecisionStatus.AMBIGUOUS for v in v_async_abs)
 
-        v_async_fail = asyncio.run(gate.aevaluate_batch(candidate="test", rubrics=["r1", "r2"], on_error="fail"))
+        v_async_fail = asyncio.run(gate.aevaluate_rubrics("test", ["r1", "r2"], on_error="fail"))
         assert len(v_async_fail) == 2
         assert all(v.status == DecisionStatus.FAILED for v in v_async_fail)
 
@@ -2525,7 +2528,7 @@ def test_logit_gate_batch_and_calibration_branches() -> None:
     # fail_fast breaks early on second
     with patch.object(gate, "_verdict_from_logprobs", side_effect=[v_pass_mock, v_fail_mock, v_pass_mock]):
         res_ff_break = asyncio.run(
-            gate.aevaluate_batch(candidate="test", rubrics=["r1", "r2", "r3"], fail_fast=True)
+            gate.aevaluate_rubrics("test", ["r1", "r2", "r3"], fail_fast=True)
         )
         assert len(res_ff_break) == 2
         assert res_ff_break[0].status == DecisionStatus.PASSED
@@ -2534,7 +2537,7 @@ def test_logit_gate_batch_and_calibration_branches() -> None:
     # fail_fast all pass
     with patch.object(gate, "_verdict_from_logprobs", side_effect=[v_pass_mock, v_pass_mock, v_pass_mock]):
         res_ff_all = asyncio.run(
-            gate.aevaluate_batch(candidate="test", rubrics=["r1", "r2", "r3"], fail_fast=True)
+            gate.aevaluate_rubrics("test", ["r1", "r2", "r3"], fail_fast=True)
         )
         assert len(res_ff_all) == 3
 
@@ -2590,18 +2593,27 @@ def test_logit_gate_batch_and_calibration_branches() -> None:
     finally:
         configure(auto_calibrate=True)
 
-    # 6. _handle_failure_snapshot with _is_cache_hit=True
+    # 6. _finalize_verdict with cache_hit=True
     v_hit = Verdict(status=DecisionStatus.PASSED, passed=True, probability=0.9, triggered_layer=gate.name, total_latency_ms=1.0)
     with patch("logitgate.cache.store_cached_verdict") as mock_store:
-        gate._handle_failure_snapshot("cand", v_hit, _is_cache_hit=True, telemetry_tags={"initial": "val"})
+        gate._finalize_verdict(v_hit, "cand", cache_hit=True, call_kwargs={"telemetry_tags": {"initial": "val"}})
         assert not mock_store.called
 
-        gate._handle_failure_snapshot("cand", v_hit, _is_cache_hit=True, telemetry_tags=None)
+        gate._finalize_verdict(v_hit, "cand", cache_hit=True, call_kwargs={"telemetry_tags": None})
         assert not mock_store.called
 
     # 7. Adaptive Conformal Inference (ACI) decision state branches
+    from logitgate.calibration.adaptive import AdaptiveDecisionState
+
     mock_aci = MagicMock()
-    mock_aci.current_decision_state.return_value = (0.5, 0.2, 0.8, -1.0, 1.0, False)
+    mock_aci.current_decision_state.return_value = AdaptiveDecisionState(
+        theta=0.5,
+        fail_threshold=0.2,
+        pass_threshold=0.8,
+        fail_log_odds=-1.0,
+        pass_log_odds=1.0,
+        force_ambiguous=False,
+    )
 
     gate_aci = LogitGate(rubric="test", backend=StubBackend())
     gate_aci.adaptive_controller = mock_aci
@@ -2616,7 +2628,14 @@ def test_logit_gate_batch_and_calibration_branches() -> None:
     )
     assert v_aci_pass.status == DecisionStatus.PASSED
 
-    mock_aci.current_decision_state.return_value = (0.5, 0.2, 0.8, -10.0, 10.0, False)
+    mock_aci.current_decision_state.return_value = AdaptiveDecisionState(
+        theta=0.5,
+        fail_threshold=0.2,
+        pass_threshold=0.8,
+        fail_log_odds=-10.0,
+        pass_log_odds=10.0,
+        force_ambiguous=False,
+    )
     v_aci_unmet = gate_aci._verdict_from_logprobs(
         top_fwd=top_fwd,
         top_rev=top_rev,
@@ -2674,7 +2693,7 @@ def test_v0140_cascade_generative_escalation_and_sink_mutants() -> None:
 
     async def _run_aclose() -> None:
         c = Cascade(gates=[_SimpleGate()])
-        c._owns_telemetry_sink = True
+        c._owns_sink = True
         mock_sink = MagicMock()
         mock_sink.aclose = AsyncMock()
         c.telemetry_sink = mock_sink
@@ -2837,21 +2856,16 @@ def test_v0140_base_gate_sink_close_mutant() -> None:
 
 
 def test_v0140_best_of_n_mutants() -> None:
-    # 0. Line 38 (ROR is not -> is): _resolve_bon_backend calls rank_gate resolve_logit_backend if present
-    sentinel = object()
-    with patch("logitgate.gates.rank_gate.resolve_logit_backend", return_value=sentinel):
-        assert _resolve_bon_backend("stub://default") is sentinel
-
-    # 1. Line 172 (ROR is not -> is): _handle_failure_snapshot sets has_normalized=True when winner exists
+    # 1. _finalize_best_verdict sets has_normalized=True when winner exists
     bon = SubmoduleBestOfNGate(rubric="which is best?", backend=StubBackend())
     with patch("logitgate.cache.store_cached_verdict") as mock_store:
-        bon._handle_failure_snapshot(
+        bon._finalize_best_verdict(
             candidate={"A": "apple", "B": "banana"},
             verdict=Verdict(
                 status=DecisionStatus.PASSED, passed=True, choice="A", triggered_layer=bon.name, total_latency_ms=1.0
             ),
-            _entries=[("A", "apple"), ("B", "banana")],
-            _is_cache_hit=False,
+            entries=[("A", "apple"), ("B", "banana")],
+            is_cache_hit=False,
         )
         mock_store.assert_called_once()
         assert mock_store.call_args.kwargs.get("has_normalized") is True
@@ -2938,7 +2952,7 @@ def test_v0140_multi_rubric_gate_mutants() -> None:
         ],
     )
     mrg._gate.adaptive_controller = MagicMock()
-    with patch.object(mrg, "evaluate_each", return_value=[v1, v2]):
+    with patch.object(mrg, "_evaluate_each_resolved", return_value=[v1, v2]):
         v_mrg = mrg.evaluate("test candidate")
     assert v_mrg.status == DecisionStatus.FAILED
     assert v_mrg.traces[0].metadata.get("raw_l1_status") == "failed"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+import socket
 import time
 from pathlib import Path
 from typing import Any
@@ -190,11 +191,18 @@ async def test_async_timeout_is_translated() -> None:
         await backend.agenerate("prompt")
 
 
+def _unused_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
 def test_cli_reports_unreachable_backend_without_traceback(capsys: pytest.CaptureFixture[str]) -> None:
-    code = main(["eval", "--rubric", "r", "--candidate", "c", "--backend", "ollama://127.0.0.1:9/m"])
+    port = _unused_loopback_port()
+    code = main(["eval", "--rubric", "r", "--candidate", "c", "--backend", f"ollama://127.0.0.1:{port}/m"])
     err = capsys.readouterr().err
     assert code == 2
-    assert err.startswith("error: Cannot connect to Ollama at http://127.0.0.1:9")
+    assert err.startswith(f"error: Cannot connect to Ollama at http://127.0.0.1:{port}")
     assert "Traceback" not in err
 
 
@@ -404,7 +412,9 @@ def test_binary_vs_non_binary_model_temperatures_and_sub_tenth_calibration() -> 
 # ----------------------------------------------------------------------------------------------
 
 
-def _ambiguous_snapshot(tmp_path: Path, backend: str = "ollama://127.0.0.1:9/m") -> Path:
+def _ambiguous_snapshot(tmp_path: Path, backend: str | None = None) -> Path:
+    if backend is None:
+        backend = f"ollama://127.0.0.1:{_unused_loopback_port()}/m"
     trace = LayerTrace(
         layer_name="LogitGate",
         status=DecisionStatus.AMBIGUOUS,
@@ -903,7 +913,7 @@ def test_pass_4_adversarial_security_and_ml_science_fixes(tmp_path: Path) -> Non
         forward_top_logprobs=[{"token": "1", "logprob": -0.05}, {"token": "5", "logprob": -4.0}],
         reverse_top_logprobs=[{"token": "5", "logprob": -0.05}, {"token": "1", "logprob": -4.0}],
     )
-    sg = ScoreGate("Rate quality", threshold=4.0, backend=low_score_stub, save_on_fail=True)
+    sg = ScoreGate("Rate quality", pass_threshold=4.0, backend=low_score_stub, save_on_fail=True)
     v_sg = sg.evaluate("bad code", snapshot_dir=tmp_path / "score_snap")
     assert v_sg.passed is False
     score_snap = VerdictSnapshot.load(tmp_path / "score_snap")
@@ -916,7 +926,7 @@ def test_pass_4_adversarial_security_and_ml_science_fixes(tmp_path: Path) -> Non
         reverse_top_logprobs=[{"token": "1", "logprob": -0.05}, {"token": "5", "logprob": -4.0}],
         diagnostic_text="[VERDICT: PASS] Great job.",
     )
-    score_cascade = ScoreGate("Rate quality", threshold=3.5, backend=high_score_stub) >> JudgeGate(
+    score_cascade = ScoreGate("Rate quality", pass_threshold=3.5, backend=high_score_stub) >> JudgeGate(
         trigger="always", backend=high_score_stub
     )
     v_sc = score_cascade.evaluate("good code")

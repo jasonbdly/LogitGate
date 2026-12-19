@@ -30,12 +30,12 @@ from logitgate import (
     VerdictSnapshot,
     check,
     normalize_tool_calls,
-    render_reference_context,
 )
 from logitgate.backends.base import StubBackend
 from logitgate.cli.commands.common import EXIT_FAILED, EXIT_OK
 from logitgate.cli.commands.eval_cmd import _cmd_eval
 from logitgate.cli.parser import create_parser
+from logitgate.debiasing.inversion import render_reference_context
 from logitgate.exceptions import ConfigurationError
 from logitgate.models import DecisionStatus
 
@@ -66,7 +66,6 @@ def test_public_api_exports_and_clean_all() -> None:
         "UnsupportedLogprobsError",
         "UnsupportedLogprobsPolicy",
         "normalize_tool_calls",
-        "render_reference_context",
     ]
     for sym in expected_top_symbols:
         assert sym in top_level_all, f"Expected {sym} in logitgate.__all__"
@@ -772,16 +771,16 @@ def test_pytest_plugin_mean_aggregation_unweighted_half_tie() -> None:
 
     with patch.object(
         gate_inst,
-        "evaluate_each",
+        "_evaluate_each_resolved",
         return_value=[
             Verdict(status=DecisionStatus.PASSED, passed=True, probability=0.90, triggered_layer="l1", total_latency_ms=1.0, traces=[LayerTrace(layer_name="l1", status=DecisionStatus.PASSED, latency_ms=1.0)]),
             Verdict(status=DecisionStatus.FAILED, passed=False, probability=0.10, triggered_layer="l2", total_latency_ms=1.0, traces=[LayerTrace(layer_name="l2", status=DecisionStatus.FAILED, latency_ms=1.0)]),
         ],
     ):
         v = gate_inst.evaluate("response")
-        # 1 passed out of 2 is NOT > 2 / 2 (1 > 1 is False). Must be FAILED!
+        # mean_prob = 0.50 is strictly between fail_threshold (0.20) and pass_threshold (0.85) -> AMBIGUOUS (passed=False).
         assert v.passed is False
-        assert v.status == DecisionStatus.FAILED
+        assert v.status == DecisionStatus.AMBIGUOUS
 
 
 def test_eval_cmd_ast_syntax_with_telemetry(tmp_path: Path) -> None:

@@ -171,7 +171,7 @@ def test_batch_evaluate_prompts_byte_identical_prefix_math() -> None:
     ]
     candidate = "def execute(cmd: str) -> None:\n    pass"
 
-    verdicts = gate.evaluate_batch(candidate, rubrics)
+    verdicts = gate.evaluate_rubrics(candidate, rubrics)
     assert len(verdicts) == 3
     assert len(backend.prompt_log) == 6
 
@@ -198,7 +198,7 @@ async def test_batch_aevaluate_prompts_byte_identical_prefix_math() -> None:
     ]
     candidate = "def execute(cmd: str) -> None:\n    pass"
 
-    verdicts = await gate.aevaluate_batch(candidate, rubrics)
+    verdicts = await gate.aevaluate_rubrics(candidate, rubrics)
     assert len(verdicts) == 3
     assert len(backend.prompt_log) == 6
 

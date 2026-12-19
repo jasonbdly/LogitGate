@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from logitgate.backends.base import LogitBackend, resolve_logit_backend
+from logitgate._validation import require_bool, require_non_empty_str, require_positive_float
+from logitgate.backends.base import LogitBackend, infer_backend_spec, resolve_logit_backend
 from logitgate.calibration.lifecycle import (
     TopLogprobs,
     _ensure_logprobs_present,
@@ -38,10 +39,10 @@ from logitgate.debiasing.softmax import (
 from logitgate.debiasing.softmax import (
     softmax_probabilities as _softmax,
 )
-from logitgate.exceptions import BackendError, ConfigurationError
+from logitgate.exceptions import BackendError, ConfigurationError, UnsupportedLogprobsError
 from logitgate.gates.base import BaseGate
+from logitgate.gates.logit_gate import UnsupportedLogprobsPolicy, _validate_rag_context_and_query
 from logitgate.models import DecisionStatus, LayerTrace, Verdict
-from logitgate.snapshot import persist_failure_snapshot
 
 if TYPE_CHECKING:
     from logitgate.calibration.profile import CalibrationProfile
@@ -69,11 +70,13 @@ def _call_resolve_logit_backend(backend_spec: Any, **kwargs: Any) -> LogitBacken
     fn = getattr(mod, "resolve_logit_backend", resolve_logit_backend) if mod else resolve_logit_backend
     return cast(LogitBackend, fn(backend_spec, **kwargs))
 
+
 RankMode = Literal["auto", "pairwise", "listwise", "round_robin", "tournament"]
 PermutationMode = Literal["derangement", "cyclic", "reverse"]
 
 _VALID_RANK_MODES = frozenset({"auto", "pairwise", "listwise", "round_robin", "tournament"})
 _VALID_PERM_MODES = frozenset({"derangement", "cyclic", "reverse"})
+_VALID_UNSUPPORTED_POLICIES = frozenset({"raise", "escalate", "sidecar"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,23 +95,47 @@ class BestOfNResult:
         return self.verdict.passed
 
 
-def _validate_optional_positive_float(name: str, value: Any) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ConfigurationError(f"{name} must be a positive float, got {value!r}")
-    vf = float(value)
-    if not math.isfinite(vf) or vf <= 0.0:
-        raise ConfigurationError(f"{name} must be a positive float, got {value!r}")
-    return vf
+RankResult = BestOfNResult
 
 
-def _normalize_context(context: Any) -> str | None:
+@dataclass(frozen=True, slots=True)
+class PairScore:
+    """Debiased pairwise comparison score between two candidates."""
+
+    debiased_log_odds: float
+    positional_bias: float
+    has_target_tokens: bool
+    forward_log_odds: float
+    reverse_log_odds: float | None
+    forward_prob: float
+    reverse_prob: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class _BatchQueryResult:
+    """Result of executing a batch of logprob queries, including sidecar metadata."""
+
+    top_list: list[TopLogprobs]
+    sidecar_used: bool = False
+    sidecar_spec: str | None = None
+    effective_temp: float | None = None
+
+
+def _normalize_context(context: Any) -> str | Sequence[str] | None:
+    _validate_rag_context_and_query(context, None)
     if context is None:
         return None
-    if not isinstance(context, str):
-        raise ConfigurationError(f"context must be a string or None, got {type(context).__name__}")
-    stripped = context.strip()
+    if isinstance(context, str):
+        stripped = context.strip()
+        return stripped or None
+    return cast(Sequence[str], context)
+
+
+def _normalize_query(query: Any) -> str | None:
+    _validate_rag_context_and_query(None, query)
+    if query is None:
+        return None
+    stripped = str(query).strip()
     return stripped or None
 
 
@@ -148,7 +175,7 @@ def _normalize_candidates(candidates: Any) -> list[tuple[str, Any]]:
 def _score_pair_from_logprobs(
     top_fwd: TopLogprobs,
     top_rev: TopLogprobs | None,
-) -> tuple[float, float, bool, float, float | None, float, float | None]:
+) -> PairScore:
     """Computes symmetric debiased log-odds ``log(P(i > j) / P(j > i))`` for one pair."""
     _ensure_logprobs_present(top_fwd, top_rev)
     fwd_has = has_any_target_token(top_fwd, ("A", "B"))
@@ -156,13 +183,52 @@ def _score_pair_from_logprobs(
     delta_1, p_fwd = compute_binary_log_odds(top_fwd, pass_token="A", fail_token="B")
     if top_rev is not None:
         delta_2, p_rev = compute_binary_log_odds(top_rev, pass_token="B", fail_token="A")
-        raw_lo = 0.5 * (delta_1 + delta_2)
-        debiased_lo = max(-100.0, min(100.0, raw_lo))
-        raw_bias = 0.5 * abs(delta_1 - delta_2)
-        pos_bias = min(100.0, raw_bias)
-        return debiased_lo, pos_bias, (fwd_has and rev_has), delta_1, delta_2, p_fwd, p_rev
-    delta_clamped = max(-100.0, min(100.0, delta_1))
-    return delta_clamped, 0.0, fwd_has, delta_1, None, p_fwd, None
+        debiased_lo = max(-100.0, min(100.0, 0.5 * (delta_1 + delta_2)))
+        pos_bias = min(100.0, 0.5 * abs(delta_1 - delta_2))
+        return PairScore(
+            debiased_log_odds=debiased_lo,
+            positional_bias=pos_bias,
+            has_target_tokens=fwd_has and rev_has,
+            forward_log_odds=delta_1,
+            reverse_log_odds=delta_2,
+            forward_prob=p_fwd,
+            reverse_prob=p_rev,
+        )
+    return PairScore(
+        debiased_log_odds=max(-100.0, min(100.0, delta_1)),
+        positional_bias=0.0,
+        has_target_tokens=fwd_has,
+        forward_log_odds=delta_1,
+        reverse_log_odds=None,
+        forward_prob=p_fwd,
+        reverse_prob=None,
+    )
+
+
+def _advance_tournament_round(
+    active: Sequence[int],
+    round_pairs: Sequence[tuple[int, int]],
+    round_tops: Sequence[TopLogprobs],
+    *,
+    step: int,
+    tree_edges: list[tuple[int, int, float]],
+    match_biases: list[float],
+    all_have_targets: bool,
+) -> tuple[list[int], bool]:
+    """Scores one tournament round's matchups and returns ``(next_round_indices, all_have_targets)``."""
+    next_round: list[int] = []
+    for idx, (i, j) in enumerate(round_pairs):
+        top_fwd = round_tops[idx * step]
+        top_rev = round_tops[idx * step + 1] if step == 2 else None
+        pair = _score_pair_from_logprobs(top_fwd, top_rev)
+        match_biases.append(pair.positional_bias)
+        all_have_targets = all_have_targets and pair.has_target_tokens
+        w_idx, l_idx = (i, j) if pair.debiased_log_odds >= 0.0 else (j, i)
+        tree_edges.append((w_idx, l_idx, abs(pair.debiased_log_odds)))
+        next_round.append(w_idx)
+    if len(active) % 2 == 1:
+        next_round.append(active[-1])
+    return next_round, all_have_targets
 
 
 class RankGate(BaseGate):
@@ -188,7 +254,11 @@ class RankGate(BaseGate):
         model: str | None = None,
         *,
         mode: RankMode = "auto",
-        context: str | None = None,
+        context: str | Sequence[str] | None = None,
+        query: str | None = None,
+        on_unsupported_logprobs: UnsupportedLogprobsPolicy = "raise",
+        sidecar_backend: LogitBackend | str | None = None,
+        sidecar_model: str | None = None,
         symmetric_debiasing: bool | None = True,
         permutation_mode: PermutationMode = "derangement",
         query_first: bool = True,
@@ -206,10 +276,7 @@ class RankGate(BaseGate):
         from logitgate.calibration.profile import resolve_calibration_profile
         from logitgate.telemetry.sinks import resolve_telemetry_sink
 
-        loaded_profile = resolve_calibration_profile(profile)
-        resolved_sink = resolve_telemetry_sink(telemetry_sink)
-        if not isinstance(rubric, str) or not rubric.strip():
-            raise ConfigurationError("rubric cannot be empty or whitespace")
+        require_non_empty_str(rubric, "rubric")
         try:
             mode_ok = mode in _VALID_RANK_MODES
         except TypeError:
@@ -226,16 +293,26 @@ class RankGate(BaseGate):
             raise ConfigurationError(
                 f"Invalid permutation_mode {permutation_mode!r}. Must be one of {sorted(_VALID_PERM_MODES)}"
             )
-        norm_ctx = _normalize_context(context)
-        if symmetric_debiasing is not None and not isinstance(symmetric_debiasing, bool):
+        try:
+            policy_ok = on_unsupported_logprobs in _VALID_UNSUPPORTED_POLICIES
+        except TypeError:
+            policy_ok = False
+        if not policy_ok:
             raise ConfigurationError(
-                f"symmetric_debiasing must be a bool or None, got {symmetric_debiasing!r}"
+                f"Invalid on_unsupported_logprobs '{on_unsupported_logprobs}'. "
+                f"Must be one of ['raise', 'escalate', 'sidecar']"
             )
-        if not isinstance(query_first, bool):
-            raise ConfigurationError(f"query_first must be a bool, got {query_first!r}")
-        if not isinstance(name, str) or not name.strip():
-            raise ConfigurationError("name must be a non-empty string")
+        if on_unsupported_logprobs == "sidecar" and sidecar_backend is None:
+            raise ConfigurationError("sidecar_backend is required when on_unsupported_logprobs='sidecar'")
 
+        norm_ctx = _normalize_context(context)
+        norm_query = _normalize_query(query)
+        if symmetric_debiasing is not None:
+            require_bool(symmetric_debiasing, "symmetric_debiasing")
+        require_bool(query_first, "query_first")
+        require_non_empty_str(name, "name")
+
+        loaded_profile = resolve_calibration_profile(profile)
         raw_min_conf = (
             min_confidence
             if min_confidence is not None
@@ -248,13 +325,42 @@ class RankGate(BaseGate):
         )
         effective_min_conf = _validate_optional_unit_float("min_confidence", raw_min_conf)
         effective_min_margin = _validate_optional_unit_float("min_margin", raw_min_margin)
-        effective_max_bias = _validate_optional_positive_float("max_positional_bias", max_positional_bias)
+        effective_max_bias = (
+            require_positive_float(max_positional_bias, "max_positional_bias")
+            if max_positional_bias is not None
+            else None
+        )
         effective_save_on_fail = _validate_optional_bool("save_on_fail", save_on_fail)
         effective_warm_prefix = _validate_optional_bool("warm_prefix", warm_prefix)
 
+        resolved_sink = resolve_telemetry_sink(telemetry_sink)
+        owns_sink = isinstance(telemetry_sink, str) or hasattr(telemetry_sink, "__fspath__")
         owns_backend = not isinstance(backend, LogitBackend)
-        resolved_backend = _call_resolve_logit_backend(backend, model=model)
+        resolved_backend: LogitBackend | None = None
+        owns_sidecar = False
+        resolved_sidecar: LogitBackend | None = None
+        eff_sidecar_model: str | None = None
+        sidecar_temp = 1.0
+        owns_cache = isinstance(cache, (str, Path))
+        resolved_cache: Any = None
         try:
+            resolved_backend = _call_resolve_logit_backend(backend, model=model)
+            if sidecar_backend is not None:
+                owns_sidecar = not isinstance(sidecar_backend, LogitBackend)
+                resolved_sidecar = _call_resolve_logit_backend(sidecar_backend, model=sidecar_model)
+                eff_sidecar_model = (
+                    sidecar_model
+                    or getattr(resolved_sidecar, "model", None)
+                    or getattr(resolved_sidecar, "model_name", None)
+                    or get_default_model()
+                )
+                sidecar_temp, _ = _resolve_gate_temperature(
+                    None,
+                    eff_sidecar_model,
+                    resolved_sidecar,
+                    loaded_profile,
+                    binary=False,
+                )
             effective_model = (
                 model
                 or getattr(resolved_backend, "model", None)
@@ -272,8 +378,14 @@ class RankGate(BaseGate):
 
             resolved_cache = resolve_verdict_cache(cache)
         except BaseException:
-            if owns_backend:
+            if owns_cache and resolved_cache not in (None, False):
+                resolved_cache.close()
+            if owns_sidecar and resolved_sidecar is not None:
+                resolved_sidecar.close()
+            if owns_backend and resolved_backend is not None:
                 resolved_backend.close()
+            if owns_sink and resolved_sink is not None and resolved_sink is not False:
+                resolved_sink.close()
             raise
 
         _warn_if_profile_model_mismatch(loaded_profile, effective_model, name)
@@ -283,6 +395,11 @@ class RankGate(BaseGate):
         self.rubric = rubric.strip()
         self.mode: RankMode = mode
         self.context = norm_ctx
+        self.query = norm_query
+        self.on_unsupported_logprobs: UnsupportedLogprobsPolicy = on_unsupported_logprobs
+        self.sidecar_backend = resolved_sidecar
+        self.sidecar_model = eff_sidecar_model
+        self.sidecar_temperature = sidecar_temp
         self.symmetric_debiasing = True if symmetric_debiasing is None else symmetric_debiasing
         self.permutation_mode: PermutationMode = permutation_mode
         self.query_first = query_first
@@ -298,11 +415,144 @@ class RankGate(BaseGate):
         self.cache = resolved_cache
         self.name = name
         self._owns_backend = owns_backend
-        self._owns_cache = isinstance(cache, (str, Path))
-        self._owns_sink = isinstance(telemetry_sink, str) or hasattr(telemetry_sink, "__fspath__")
+        self._owns_sidecar_backend = owns_sidecar
+        self._owns_cache = owns_cache
+        self._owns_sink = owns_sink
+
+    def evaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
+        """Evaluates and ranks candidate artifacts synchronously."""
+        from logitgate.cache import lookup_cached_verdict
+
+        entries = _normalize_candidates(candidate)
+        eff_mode = self._resolve_effective_mode(len(entries))
+        eff_ctx, eff_query = self._effective_context_and_query(kwargs)
+        self._ensure_calibrated()
+        hit = lookup_cached_verdict(
+            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
+        )
+        if hit is not None:
+            return self._finalize_rank_verdict(candidate, hit, is_cache_hit=True, call_kwargs=kwargs)
+
+        t0 = time.perf_counter()
+        nonce = secrets.token_hex(8)
+        try:
+            if eff_mode == "tournament":
+                verdict = self._run_tournament_sync(entries, eff_ctx, eff_query, nonce, t0, kwargs)
+            else:
+                prompts, allowed, top_k, batch_state = self._prepare_eval_batch(
+                    eff_mode, entries, eff_ctx, eff_query, nonce
+                )
+                batch = self._query_prompts_sync(prompts, allowed_tokens=allowed, top_k=top_k)
+                verdict = self._score_eval_batch(eff_mode, entries, batch_state, batch, t0, kwargs)
+        except UnsupportedLogprobsError as exc:
+            if self.on_unsupported_logprobs == "escalate":
+                verdict = self._escalate_unsupported(entries, str(exc), t0)
+                return self._finalize_rank_verdict(candidate, verdict, entries=entries, call_kwargs=kwargs)
+            raise
+        return self._finalize_rank_verdict(candidate, verdict, entries=entries, call_kwargs=kwargs)
+
+    async def aevaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
+        """Evaluates and ranks candidate artifacts asynchronously."""
+        from logitgate.cache import lookup_cached_verdict
+
+        entries = _normalize_candidates(candidate)
+        eff_mode = self._resolve_effective_mode(len(entries))
+        eff_ctx, eff_query = self._effective_context_and_query(kwargs)
+        await self._aensure_calibrated()
+        hit = lookup_cached_verdict(
+            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
+        )
+        if hit is not None:
+            return self._finalize_rank_verdict(candidate, hit, is_cache_hit=True, call_kwargs=kwargs)
+
+        t0 = time.perf_counter()
+        nonce = secrets.token_hex(8)
+        warm = _resolve_warm_prefix(self.warm_prefix, self.backend)
+        try:
+            if eff_mode == "tournament":
+                verdict = await self._run_tournament_async(
+                    entries, eff_ctx, eff_query, nonce, warm, t0, kwargs
+                )
+            else:
+                prompts, allowed, top_k, batch_state = self._prepare_eval_batch(
+                    eff_mode, entries, eff_ctx, eff_query, nonce
+                )
+                batch = await self._aquery_prompts(
+                    prompts, allowed_tokens=allowed, top_k=top_k, warm_first=warm
+                )
+                verdict = self._score_eval_batch(eff_mode, entries, batch_state, batch, t0, kwargs)
+        except UnsupportedLogprobsError as exc:
+            if self.on_unsupported_logprobs == "escalate":
+                verdict = self._escalate_unsupported(entries, str(exc), t0)
+                return self._finalize_rank_verdict(candidate, verdict, entries=entries, call_kwargs=kwargs)
+            raise
+        return self._finalize_rank_verdict(candidate, verdict, entries=entries, call_kwargs=kwargs)
+
+    def rank(self, candidates: Any, **kwargs: Any) -> BestOfNResult:
+        """Evaluates ``candidates`` and returns a structured `BestOfNResult`."""
+        entries = _normalize_candidates(candidates)
+        verdict = self.evaluate(candidates, **kwargs)
+        return self._to_result(entries, verdict)
+
+    async def arank(self, candidates: Any, **kwargs: Any) -> BestOfNResult:
+        """Async variant of `rank`."""
+        entries = _normalize_candidates(candidates)
+        verdict = await self.aevaluate(candidates, **kwargs)
+        return self._to_result(entries, verdict)
+
+    def replay_config(self) -> dict[str, Any]:
+        config: dict[str, Any] = {
+            "gate_type": "RankGate",
+            "rubric": self.rubric,
+            "backend": infer_backend_spec(self.backend),
+            "mode": self.mode,
+            "symmetric_debiasing": self.symmetric_debiasing,
+            "permutation_mode": self.permutation_mode,
+            "query_first": self.query_first,
+            "logit_temperature": self.logit_temperature,
+            "name": self.name,
+        }
+        if self.context is not None:
+            config["context"] = self.context
+        if self.query is not None:
+            config["query"] = self.query
+        if self.on_unsupported_logprobs != "raise":
+            config["on_unsupported_logprobs"] = self.on_unsupported_logprobs
+        if self.sidecar_backend is not None:
+            config["sidecar_backend"] = infer_backend_spec(self.sidecar_backend)
+        if self.sidecar_model is not None:
+            config["sidecar_model"] = self.sidecar_model
+        if self.min_confidence is not None:
+            config["min_confidence"] = self.min_confidence
+        if self.min_margin is not None:
+            config["min_margin"] = self.min_margin
+        if self.max_positional_bias is not None:
+            config["max_positional_bias"] = self.max_positional_bias
+        if self.warm_prefix is not None:
+            config["warm_prefix"] = self.warm_prefix
+        model = (
+            self.model
+            or getattr(self.backend, "model", None)
+            or getattr(self.backend, "model_name", None)
+        )
+        if model:
+            config["model"] = model
+        return config
+
+    def __repr__(self) -> str:
+        rubric_repr = repr(self.rubric[:40] + "..." if len(self.rubric) > 40 else self.rubric)
+        return f"RankGate(rubric={rubric_repr}, mode={self.mode!r}, backend={self.backend!r})"
+
+    # ------------------------------------------------------------------
+    # Internal calibration, prompt compilation, and query dispatch
+    # ------------------------------------------------------------------
 
     def _ensure_calibrated(self) -> None:
-        if not self._needs_lazy_calibration or not self.model:
+        if (
+            not self._needs_lazy_calibration
+            or not self.model
+            or getattr(self.backend, "supports_logprobs", True) is False
+        ):
             return
         with self._calibration_lock:
             if not self._needs_lazy_calibration:
@@ -311,14 +561,27 @@ class RankGate(BaseGate):
             self._needs_lazy_calibration = False
 
     async def _aensure_calibrated(self) -> None:
-        if not self._needs_lazy_calibration or not self.model:
+        if (
+            not self._needs_lazy_calibration
+            or not self.model
+            or getattr(self.backend, "supports_logprobs", True) is False
+        ):
             return
         temp = await _call_lazy_calibrate_async(self.model, self.backend, binary=False)
         with self._calibration_lock:
             self.logit_temperature = temp
             self._needs_lazy_calibration = False
 
-    def _resolve_effective_mode(self, n: int) -> Literal["pairwise", "listwise", "round_robin", "tournament"]:
+    def _effective_context_and_query(
+        self, call_kwargs: Mapping[str, Any]
+    ) -> tuple[str | Sequence[str] | None, str | None]:
+        eff_ctx = _normalize_context(call_kwargs["context"]) if "context" in call_kwargs else self.context
+        eff_query = _normalize_query(call_kwargs["query"]) if "query" in call_kwargs else self.query
+        return eff_ctx, eff_query
+
+    def _resolve_effective_mode(
+        self, n: int
+    ) -> Literal["pairwise", "listwise", "round_robin", "tournament"]:
         if self.mode == "auto":
             if n == 2:
                 return "pairwise"
@@ -355,7 +618,8 @@ class RankGate(BaseGate):
         cand_i: Any,
         cand_j: Any,
         *,
-        effective_context: str | None,
+        effective_context: str | Sequence[str] | None,
+        effective_query: str | None = None,
         nonce: str,
     ) -> list[str]:
         p1 = compile_pairwise_prompt(
@@ -363,6 +627,7 @@ class RankGate(BaseGate):
             cand_i,
             cand_j,
             context=effective_context,
+            query=effective_query,
             token_a="A",
             token_b="B",
             query_first=self.query_first,
@@ -375,6 +640,7 @@ class RankGate(BaseGate):
             cand_j,
             cand_i,
             context=effective_context,
+            query=effective_query,
             token_a="A",
             token_b="B",
             query_first=self.query_first,
@@ -386,7 +652,8 @@ class RankGate(BaseGate):
         self,
         entries: Sequence[tuple[str, Any]],
         *,
-        effective_context: str | None,
+        effective_context: str | Sequence[str] | None,
+        effective_query: str | None = None,
         nonce: str,
     ) -> tuple[list[str], list[str], list[list[int]]]:
         n = len(entries)
@@ -400,14 +667,85 @@ class RankGate(BaseGate):
                     self.rubric,
                     slotted,
                     context=effective_context,
+                    query=effective_query,
                     query_first=self.query_first,
                     boundary_nonce=nonce,
                 )
             )
         return slot_keys, prompts, perms
 
-    async def _aquery_prompts(
+    def _prepare_eval_batch(
         self,
+        eff_mode: Literal["pairwise", "listwise", "round_robin"],
+        entries: list[tuple[str, Any]],
+        eff_ctx: str | Sequence[str] | None,
+        eff_query: str | None,
+        nonce: str,
+    ) -> tuple[list[str], list[str], int, dict[str, Any]]:
+        if eff_mode == "pairwise":
+            prompts = self._build_pair_prompts(
+                entries[0][1],
+                entries[1][1],
+                effective_context=eff_ctx,
+                effective_query=eff_query,
+                nonce=nonce,
+            )
+            return prompts, ["A", "B"], 10, {}
+        if eff_mode == "round_robin":
+            n = len(entries)
+            pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
+            rr_prompts: list[str] = []
+            for i, j in pairs:
+                rr_prompts.extend(
+                    self._build_pair_prompts(
+                        entries[i][1],
+                        entries[j][1],
+                        effective_context=eff_ctx,
+                        effective_query=eff_query,
+                        nonce=nonce,
+                    )
+                )
+            return rr_prompts, ["A", "B"], 10, {"pairs": pairs}
+        slot_keys, prompts, perms = self._build_listwise_prompts(
+            entries, effective_context=eff_ctx, effective_query=eff_query, nonce=nonce
+        )
+        return prompts, slot_keys, max(10, 2 * len(slot_keys)), {"slot_keys": slot_keys, "perms": perms}
+
+    def _score_eval_batch(
+        self,
+        eff_mode: Literal["pairwise", "listwise", "round_robin"],
+        entries: list[tuple[str, Any]],
+        batch_state: Mapping[str, Any],
+        batch: _BatchQueryResult,
+        t0: float,
+        call_kwargs: Mapping[str, Any],
+    ) -> Verdict:
+        if eff_mode == "pairwise":
+            return self._compute_pairwise_verdict(entries, batch, t0, call_kwargs)
+        if eff_mode == "round_robin":
+            return self._compute_round_robin_verdict(
+                entries, batch_state["pairs"], batch, t0, call_kwargs
+            )
+        return self._compute_listwise_verdict(
+            entries, batch_state["slot_keys"], batch_state["perms"], batch, t0, call_kwargs
+        )
+
+    def _query_backend_sync(
+        self,
+        backend: LogitBackend,
+        prompts: Sequence[str],
+        *,
+        allowed_tokens: list[str],
+        top_k: int,
+    ) -> list[TopLogprobs]:
+        return [
+            backend.query_top_logprobs(p, top_k=top_k, allowed_tokens=allowed_tokens)
+            for p in prompts
+        ]
+
+    async def _aquery_backend(
+        self,
+        backend: LogitBackend,
         prompts: Sequence[str],
         *,
         allowed_tokens: list[str],
@@ -418,18 +756,18 @@ class RankGate(BaseGate):
             return []
         if len(prompts) == 1:
             return [
-                await self.backend.aquery_top_logprobs(
+                await backend.aquery_top_logprobs(
                     prompts[0], top_k=top_k, allowed_tokens=allowed_tokens
                 )
             ]
         if warm_first:
-            first = await self.backend.aquery_top_logprobs(
+            first = await backend.aquery_top_logprobs(
                 prompts[0], top_k=top_k, allowed_tokens=allowed_tokens
             )
             rest = list(
                 await asyncio.gather(
                     *[
-                        self.backend.aquery_top_logprobs(p, top_k=top_k, allowed_tokens=allowed_tokens)
+                        backend.aquery_top_logprobs(p, top_k=top_k, allowed_tokens=allowed_tokens)
                         for p in prompts[1:]
                     ]
                 )
@@ -438,10 +776,304 @@ class RankGate(BaseGate):
         return list(
             await asyncio.gather(
                 *[
-                    self.backend.aquery_top_logprobs(p, top_k=top_k, allowed_tokens=allowed_tokens)
+                    backend.aquery_top_logprobs(p, top_k=top_k, allowed_tokens=allowed_tokens)
                     for p in prompts
                 ]
             )
+        )
+
+    def _query_prompts_sync(
+        self,
+        prompts: Sequence[str],
+        *,
+        allowed_tokens: list[str],
+        top_k: int,
+    ) -> _BatchQueryResult:
+        supports = getattr(self.backend, "supports_logprobs", True) is not False
+        if not supports:
+            return self._fallback_prompts_sync(
+                prompts,
+                allowed_tokens=allowed_tokens,
+                top_k=top_k,
+                reason=f"Backend '{getattr(self.backend, 'model', 'unknown')}' does not support logprobs.",
+            )
+        try:
+            top_list = self._query_backend_sync(
+                self.backend, prompts, allowed_tokens=allowed_tokens, top_k=top_k
+            )
+            return _BatchQueryResult(top_list=top_list)
+        except UnsupportedLogprobsError as exc:
+            if self.on_unsupported_logprobs in ("raise", "escalate"):
+                raise
+            return self._fallback_prompts_sync(
+                prompts,
+                allowed_tokens=allowed_tokens,
+                top_k=top_k,
+                reason=str(exc),
+                cause=exc,
+            )
+
+    def _fallback_prompts_sync(
+        self,
+        prompts: Sequence[str],
+        *,
+        allowed_tokens: list[str],
+        top_k: int,
+        reason: str,
+        cause: BaseException | None = None,
+    ) -> _BatchQueryResult:
+        if self.on_unsupported_logprobs in ("raise", "escalate"):
+            raise UnsupportedLogprobsError(reason) from cause
+        if self.sidecar_backend is None:
+            raise ConfigurationError(
+                "sidecar_backend is required when on_unsupported_logprobs='sidecar'"
+            ) from cause
+        top_list = self._query_backend_sync(
+            self.sidecar_backend, prompts, allowed_tokens=allowed_tokens, top_k=top_k
+        )
+        return _BatchQueryResult(
+            top_list=top_list,
+            sidecar_used=True,
+            sidecar_spec=infer_backend_spec(self.sidecar_backend),
+            effective_temp=self.sidecar_temperature,
+        )
+
+    async def _aquery_prompts(
+        self,
+        prompts: Sequence[str],
+        *,
+        allowed_tokens: list[str],
+        top_k: int,
+        warm_first: bool,
+    ) -> _BatchQueryResult:
+        supports = getattr(self.backend, "supports_logprobs", True) is not False
+        if not supports:
+            return await self._afallback_prompts(
+                prompts,
+                allowed_tokens=allowed_tokens,
+                top_k=top_k,
+                reason=f"Backend '{getattr(self.backend, 'model', 'unknown')}' does not support logprobs.",
+            )
+        try:
+            top_list = await self._aquery_backend(
+                self.backend,
+                prompts,
+                allowed_tokens=allowed_tokens,
+                top_k=top_k,
+                warm_first=warm_first,
+            )
+            return _BatchQueryResult(top_list=top_list)
+        except UnsupportedLogprobsError as exc:
+            if self.on_unsupported_logprobs in ("raise", "escalate"):
+                raise
+            return await self._afallback_prompts(
+                prompts,
+                allowed_tokens=allowed_tokens,
+                top_k=top_k,
+                reason=str(exc),
+                cause=exc,
+            )
+
+    async def _afallback_prompts(
+        self,
+        prompts: Sequence[str],
+        *,
+        allowed_tokens: list[str],
+        top_k: int,
+        reason: str,
+        cause: BaseException | None = None,
+    ) -> _BatchQueryResult:
+        if self.on_unsupported_logprobs in ("raise", "escalate"):
+            raise UnsupportedLogprobsError(reason) from cause
+        if self.sidecar_backend is None:
+            raise ConfigurationError(
+                "sidecar_backend is required when on_unsupported_logprobs='sidecar'"
+            ) from cause
+        sidecar_warm = _resolve_warm_prefix(self.warm_prefix, self.sidecar_backend)
+        top_list = await self._aquery_backend(
+            self.sidecar_backend,
+            prompts,
+            allowed_tokens=allowed_tokens,
+            top_k=top_k,
+            warm_first=sidecar_warm,
+        )
+        return _BatchQueryResult(
+            top_list=top_list,
+            sidecar_used=True,
+            sidecar_spec=infer_backend_spec(self.sidecar_backend),
+            effective_temp=self.sidecar_temperature,
+        )
+
+    def _run_tournament_sync(
+        self,
+        entries: list[tuple[str, Any]],
+        eff_ctx: str | Sequence[str] | None,
+        eff_query: str | None,
+        nonce: str,
+        t0: float,
+        call_kwargs: Mapping[str, Any],
+    ) -> Verdict:
+        active = list(range(len(entries)))
+        tree_edges: list[tuple[int, int, float]] = []
+        match_biases: list[float] = []
+        all_have_targets = True
+        num_rounds = 0
+        llm_calls = 0
+        step = 2 if self.symmetric_debiasing else 1
+        sidecar_used = False
+        sidecar_spec: str | None = None
+        effective_temp: float | None = None
+
+        while len(active) > 1:
+            num_rounds += 1
+            round_pairs = [(active[k], active[k + 1]) for k in range(0, len(active) - 1, 2)]
+            round_prompts: list[str] = []
+            for i, j in round_pairs:
+                round_prompts.extend(
+                    self._build_pair_prompts(
+                        entries[i][1],
+                        entries[j][1],
+                        effective_context=eff_ctx,
+                        effective_query=eff_query,
+                        nonce=nonce,
+                    )
+                )
+            batch = self._query_prompts_sync(round_prompts, allowed_tokens=["A", "B"], top_k=10)
+            if batch.sidecar_used:
+                sidecar_used = True
+                sidecar_spec = batch.sidecar_spec
+                effective_temp = batch.effective_temp
+            llm_calls += len(batch.top_list)
+            active, all_have_targets = _advance_tournament_round(
+                active,
+                round_pairs,
+                batch.top_list,
+                step=step,
+                tree_edges=tree_edges,
+                match_biases=match_biases,
+                all_have_targets=all_have_targets,
+            )
+
+        return self._compute_tournament_verdict(
+            entries,
+            active[0],
+            tree_edges,
+            match_biases,
+            all_have_targets,
+            num_rounds,
+            llm_calls,
+            t0,
+            call_kwargs,
+            sidecar_used=sidecar_used,
+            sidecar_spec=sidecar_spec,
+            effective_temp=effective_temp,
+        )
+
+    async def _run_tournament_async(
+        self,
+        entries: list[tuple[str, Any]],
+        eff_ctx: str | Sequence[str] | None,
+        eff_query: str | None,
+        nonce: str,
+        warm: bool,
+        t0: float,
+        call_kwargs: Mapping[str, Any],
+    ) -> Verdict:
+        active = list(range(len(entries)))
+        tree_edges: list[tuple[int, int, float]] = []
+        match_biases: list[float] = []
+        all_have_targets = True
+        num_rounds = 0
+        llm_calls = 0
+        step = 2 if self.symmetric_debiasing else 1
+        warm_pending = warm
+        sidecar_used = False
+        sidecar_spec: str | None = None
+        effective_temp: float | None = None
+
+        while len(active) > 1:
+            num_rounds += 1
+            round_pairs = [(active[k], active[k + 1]) for k in range(0, len(active) - 1, 2)]
+            round_prompts: list[str] = []
+            for i, j in round_pairs:
+                round_prompts.extend(
+                    self._build_pair_prompts(
+                        entries[i][1],
+                        entries[j][1],
+                        effective_context=eff_ctx,
+                        effective_query=eff_query,
+                        nonce=nonce,
+                    )
+                )
+            batch = await self._aquery_prompts(
+                round_prompts, allowed_tokens=["A", "B"], top_k=10, warm_first=warm_pending
+            )
+            warm_pending = False
+            if batch.sidecar_used:
+                sidecar_used = True
+                sidecar_spec = batch.sidecar_spec
+                effective_temp = batch.effective_temp
+            llm_calls += len(batch.top_list)
+            active, all_have_targets = _advance_tournament_round(
+                active,
+                round_pairs,
+                batch.top_list,
+                step=step,
+                tree_edges=tree_edges,
+                match_biases=match_biases,
+                all_have_targets=all_have_targets,
+            )
+
+        return self._compute_tournament_verdict(
+            entries,
+            active[0],
+            tree_edges,
+            match_biases,
+            all_have_targets,
+            num_rounds,
+            llm_calls,
+            t0,
+            call_kwargs,
+            sidecar_used=sidecar_used,
+            sidecar_spec=sidecar_spec,
+            effective_temp=effective_temp,
+        )
+
+    # ------------------------------------------------------------------
+    # Pure scoring & verdict assembly helpers
+    # ------------------------------------------------------------------
+
+    def _escalate_unsupported(
+        self,
+        entries: list[tuple[str, Any]],
+        exc_msg: str,
+        t0: float,
+    ) -> Verdict:
+        latency = (time.perf_counter() - t0) * 1000.0
+        reason = f"[{self.name}] Backend does not support logprobs; escalating ({exc_msg})"
+        trace = LayerTrace(
+            layer_name=self.name,
+            status=DecisionStatus.AMBIGUOUS,
+            latency_ms=latency,
+            tokens_generated=0,
+            metadata={
+                "abstained_reason": "unsupported_logprobs",
+                "fallback_policy": "escalate",
+                "ranking": [k for k, _ in entries],
+                "winner_index": None,
+            },
+        )
+        return Verdict(
+            passed=False,
+            status=DecisionStatus.AMBIGUOUS,
+            probability=None,
+            choice=None,
+            choice_probabilities=None,
+            triggered_layer=self.name,
+            total_latency_ms=latency,
+            total_tokens_generated=0,
+            reason=reason,
+            traces=[trace],
         )
 
     def _finalize_ranking_verdict(
@@ -460,9 +1092,13 @@ class RankGate(BaseGate):
         forward_log_odds: float | None = None,
         reverse_log_odds: float | None = None,
         call_kwargs: Mapping[str, Any] | None = None,
+        sidecar_used: bool = False,
+        sidecar_spec: str | None = None,
+        effective_temp: float | None = None,
     ) -> Verdict:
         keys = [k for k, _ in entries]
-        probs = _softmax(worths, self.logit_temperature)
+        temp = effective_temp if effective_temp is not None else self.logit_temperature
+        probs = _softmax(worths, temp)
         ordered = sorted(
             enumerate(entries),
             key=lambda item: (-worths[item[1][0]], item[0]),
@@ -520,6 +1156,10 @@ class RankGate(BaseGate):
         }
         if extra_meta:
             meta.update(extra_meta)
+        if sidecar_used:
+            meta["sidecar_used"] = True
+            meta["sidecar_backend"] = sidecar_spec
+            meta["fallback_policy"] = "sidecar"
         if abstained_reason is not None:
             meta["abstained_reason"] = abstained_reason
 
@@ -558,34 +1198,40 @@ class RankGate(BaseGate):
     def _compute_pairwise_verdict(
         self,
         entries: list[tuple[str, Any]],
-        top_list: Sequence[TopLogprobs],
+        batch: _BatchQueryResult,
         t0: float,
         call_kwargs: Mapping[str, Any],
     ) -> Verdict:
-        top_fwd = list(top_list[0])
-        top_rev = list(top_list[1]) if len(top_list) > 1 else None
-        debiased_lo, pos_bias, has_t, d1, d2, p1, p2 = _score_pair_from_logprobs(top_fwd, top_rev)
-        worths = {entries[0][0]: 0.5 * debiased_lo, entries[1][0]: -0.5 * debiased_lo}
+        top_fwd = list(batch.top_list[0])
+        top_rev = list(batch.top_list[1]) if len(batch.top_list) > 1 else None
+        pair = _score_pair_from_logprobs(top_fwd, top_rev)
+        worths = {
+            entries[0][0]: 0.5 * pair.debiased_log_odds,
+            entries[1][0]: -0.5 * pair.debiased_log_odds,
+        }
         return self._finalize_ranking_verdict(
             entries,
             worths,
             effective_mode="pairwise",
-            pos_bias=pos_bias,
-            all_have_targets=has_t,
-            llm_calls=len(top_list),
+            pos_bias=pair.positional_bias,
+            all_have_targets=pair.has_target_tokens,
+            llm_calls=len(batch.top_list),
             t0=t0,
-            forward_prob=p1,
-            reverse_prob=p2,
-            forward_log_odds=d1,
-            reverse_log_odds=d2,
+            forward_prob=pair.forward_prob,
+            reverse_prob=pair.reverse_prob,
+            forward_log_odds=pair.forward_log_odds,
+            reverse_log_odds=pair.reverse_log_odds,
             call_kwargs=call_kwargs,
+            sidecar_used=batch.sidecar_used,
+            sidecar_spec=batch.sidecar_spec,
+            effective_temp=batch.effective_temp,
         )
 
     def _compute_round_robin_verdict(
         self,
         entries: list[tuple[str, Any]],
         pairs: Sequence[tuple[int, int]],
-        top_list: Sequence[TopLogprobs],
+        batch: _BatchQueryResult,
         t0: float,
         call_kwargs: Mapping[str, Any],
     ) -> Verdict:
@@ -597,14 +1243,14 @@ class RankGate(BaseGate):
         all_have_targets = True
 
         for idx, (i, j) in enumerate(pairs):
-            top_fwd = list(top_list[idx * step])
-            top_rev = list(top_list[idx * step + 1]) if step == 2 else None
-            z_ij, bias_ij, has_t, _, _, _, _ = _score_pair_from_logprobs(top_fwd, top_rev)
-            z_mat[i][j] = z_ij
-            z_mat[j][i] = -z_ij
-            pair_diffs.append(((i, j), z_ij))
-            pair_biases.append(bias_ij)
-            all_have_targets = all_have_targets and has_t
+            top_fwd = list(batch.top_list[idx * step])
+            top_rev = list(batch.top_list[idx * step + 1]) if step == 2 else None
+            pair = _score_pair_from_logprobs(top_fwd, top_rev)
+            z_mat[i][j] = pair.debiased_log_odds
+            z_mat[j][i] = -pair.debiased_log_odds
+            pair_diffs.append(((i, j), pair.debiased_log_odds))
+            pair_biases.append(pair.positional_bias)
+            all_have_targets = all_have_targets and pair.has_target_tokens
 
         w = [sum(z_mat[i][j] for j in range(n) if j != i) / float(n) for i in range(n)]
         if n >= 3 and pair_diffs:
@@ -621,10 +1267,13 @@ class RankGate(BaseGate):
             effective_mode="round_robin",
             pos_bias=pos_bias,
             all_have_targets=all_have_targets,
-            llm_calls=len(top_list),
+            llm_calls=len(batch.top_list),
             t0=t0,
             extra_meta={"cycle_residual": round(cycle_res, 4), "pairs_evaluated": len(pairs)},
             call_kwargs=call_kwargs,
+            sidecar_used=batch.sidecar_used,
+            sidecar_spec=batch.sidecar_spec,
+            effective_temp=batch.effective_temp,
         )
 
     def _compute_listwise_verdict(
@@ -632,11 +1281,11 @@ class RankGate(BaseGate):
         entries: list[tuple[str, Any]],
         slot_keys: list[str],
         perms: Sequence[Sequence[int]],
-        top_list: Sequence[TopLogprobs],
+        batch: _BatchQueryResult,
         t0: float,
         call_kwargs: Mapping[str, Any],
     ) -> Verdict:
-        if not top_list:
+        if not batch.top_list:
             raise BackendError("Backend returned no token log-probabilities (top_logprobs is empty).")
         keys = [k for k, _ in entries]
         n = len(entries)
@@ -645,7 +1294,7 @@ class RankGate(BaseGate):
         per_pass_norm: list[dict[str, float]] = []
         all_have_targets = True
 
-        for top, perm in zip(top_list, perms, strict=True):
+        for top, perm in zip(batch.top_list, perms, strict=True):
             top_l = list(top)
             _ensure_logprobs_present(top_l)
             all_have_targets = all_have_targets and has_any_target_token(top_l, slot_keys)
@@ -677,10 +1326,13 @@ class RankGate(BaseGate):
             effective_mode="listwise",
             pos_bias=pos_bias,
             all_have_targets=all_have_targets,
-            llm_calls=len(top_list),
+            llm_calls=len(batch.top_list),
             t0=t0,
             extra_meta={"permutation_mode": self.permutation_mode},
             call_kwargs=call_kwargs,
+            sidecar_used=batch.sidecar_used,
+            sidecar_spec=batch.sidecar_spec,
+            effective_temp=batch.effective_temp,
         )
 
     def _compute_tournament_verdict(
@@ -694,6 +1346,10 @@ class RankGate(BaseGate):
         llm_calls: int,
         t0: float,
         call_kwargs: Mapping[str, Any],
+        *,
+        sidecar_used: bool = False,
+        sidecar_spec: str | None = None,
+        effective_temp: float | None = None,
     ) -> Verdict:
         n = len(entries)
         raw_w: dict[int, float] = {champion_idx: 0.0}
@@ -714,281 +1370,38 @@ class RankGate(BaseGate):
             t0=t0,
             extra_meta={"rounds": num_rounds, "matches_played": len(tree_edges)},
             call_kwargs=call_kwargs,
+            sidecar_used=sidecar_used,
+            sidecar_spec=sidecar_spec,
+            effective_temp=effective_temp,
         )
 
-    def _handle_failure_snapshot(
+    def _finalize_rank_verdict(
         self,
         candidate: Any,
         verdict: Verdict,
         *,
-        _entries: Sequence[tuple[str, Any]] | None = None,
-        _is_cache_hit: bool = False,
-        **kwargs: Any,
+        entries: Sequence[tuple[str, Any]] | None = None,
+        is_cache_hit: bool = False,
+        call_kwargs: Mapping[str, Any] | None = None,
     ) -> Verdict:
-        from logitgate.cache import store_cached_verdict
-        from logitgate.telemetry.sinks import emit_verdict_telemetry
-
-        call_kw = kwargs
-        if _is_cache_hit:
-            raw_tags = kwargs.get("telemetry_tags")
-            merged_tags = dict(raw_tags) if isinstance(raw_tags, dict) else {}
-            merged_tags["cache_hit"] = True
-            call_kw = {**kwargs, "telemetry_tags": merged_tags}
-        else:
-            has_win = bool(verdict.passed and verdict.choice is not None and _entries is not None)
-            win_cand = dict(_entries)[verdict.choice] if (has_win and _entries is not None and verdict.choice is not None) else None
-            store_cached_verdict(
-                self,
-                candidate,
-                verdict,
-                gate_cache=self.cache,
-                call_kwargs=kwargs,
-                has_normalized=has_win,
-                normalized_artifact=win_cand,
-            )
-
-        emit_verdict_telemetry(
+        has_win = bool(verdict.passed and verdict.choice is not None and entries is not None)
+        win_cand = (
+            dict(entries)[verdict.choice]
+            if (has_win and entries is not None and verdict.choice is not None)
+            else None
+        )
+        return self._finalize_verdict(
             verdict,
-            candidate=candidate,
-            gate_name=self.name,
-            gate_type="RankGate",
-            rubric=self.rubric,
-            model=self.model,
-            backend=self.backend,
-            gate_sink=self.telemetry_sink,
-            call_kwargs=call_kw,
+            candidate,
+            call_kwargs=call_kwargs,
+            rubric_text=self.rubric,
+            cache_hit=is_cache_hit,
+            has_normalized=has_win,
+            normalized_artifact=win_cand,
+            save_snapshot=not verdict.passed,
+            model_override=self.model,
+            backend_override=self.backend,
         )
-        if verdict.passed:
-            return verdict
-        return persist_failure_snapshot(
-            verdict,
-            candidate=candidate,
-            rubric=self.rubric,
-            gate_config=self.replay_config(),
-            save_on_fail=kwargs.get("save_on_fail", self.save_on_fail),
-            test_name=kwargs.get("test_name"),
-            snapshot_dir=kwargs.get("snapshot_dir"),
-        )
-
-    def replay_config(self) -> dict[str, Any]:
-        from logitgate.backends.base import infer_backend_spec
-
-        config: dict[str, Any] = {
-            "gate_type": "RankGate",
-            "rubric": self.rubric,
-            "backend": infer_backend_spec(self.backend),
-            "mode": self.mode,
-            "symmetric_debiasing": self.symmetric_debiasing,
-            "permutation_mode": self.permutation_mode,
-            "query_first": self.query_first,
-            "logit_temperature": self.logit_temperature,
-            "name": self.name,
-        }
-        if self.context is not None:
-            config["context"] = self.context
-        if self.min_confidence is not None:
-            config["min_confidence"] = self.min_confidence
-        if self.min_margin is not None:
-            config["min_margin"] = self.min_margin
-        if self.max_positional_bias is not None:
-            config["max_positional_bias"] = self.max_positional_bias
-        if self.warm_prefix is not None:
-            config["warm_prefix"] = self.warm_prefix
-        model = (
-            self.model
-            or getattr(self.backend, "model", None)
-            or getattr(self.backend, "model_name", None)
-        )
-        if model:
-            config["model"] = model
-        return config
-
-    def __repr__(self) -> str:
-        rubric_repr = repr(self.rubric[:40] + "..." if len(self.rubric) > 40 else self.rubric)
-        return f"RankGate(rubric={rubric_repr}, mode={self.mode!r}, backend={self.backend!r})"
-
-    def _effective_context(self, call_kwargs: Mapping[str, Any]) -> str | None:
-        if "context" in call_kwargs:
-            return _normalize_context(call_kwargs["context"])
-        return self.context
-
-    def evaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
-        from logitgate.cache import lookup_cached_verdict
-
-        entries = _normalize_candidates(candidate)
-        eff_mode = self._resolve_effective_mode(len(entries))
-        eff_ctx = self._effective_context(kwargs)
-        self._ensure_calibrated()
-        hit = lookup_cached_verdict(
-            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
-        )
-        if hit is not None:
-            return self._handle_failure_snapshot(
-                candidate, hit, _is_cache_hit=True, **kwargs
-            )
-        t0 = time.perf_counter()
-        nonce = secrets.token_hex(8)
-
-        if eff_mode == "pairwise":
-            prompts = self._build_pair_prompts(entries[0][1], entries[1][1], effective_context=eff_ctx, nonce=nonce)
-            top_list = [self.backend.query_top_logprobs(p, top_k=10, allowed_tokens=["A", "B"]) for p in prompts]
-            verdict = self._compute_pairwise_verdict(entries, top_list, t0, kwargs)
-            return self._handle_failure_snapshot(candidate, verdict, _entries=entries, **kwargs)
-
-        if eff_mode == "round_robin":
-            n = len(entries)
-            pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
-            rr_prompts: list[str] = []
-            for i, j in pairs:
-                rr_prompts.extend(
-                    self._build_pair_prompts(entries[i][1], entries[j][1], effective_context=eff_ctx, nonce=nonce)
-                )
-            top_list = [self.backend.query_top_logprobs(p, top_k=10, allowed_tokens=["A", "B"]) for p in rr_prompts]
-            verdict = self._compute_round_robin_verdict(entries, pairs, top_list, t0, kwargs)
-            return self._handle_failure_snapshot(candidate, verdict, _entries=entries, **kwargs)
-
-        if eff_mode == "listwise":
-            slot_keys, prompts, perms = self._build_listwise_prompts(entries, effective_context=eff_ctx, nonce=nonce)
-            top_k = max(10, 2 * len(slot_keys))
-            top_list = [self.backend.query_top_logprobs(p, top_k=top_k, allowed_tokens=slot_keys) for p in prompts]
-            verdict = self._compute_listwise_verdict(entries, slot_keys, perms, top_list, t0, kwargs)
-            return self._handle_failure_snapshot(candidate, verdict, _entries=entries, **kwargs)
-
-        # tournament
-        active = list(range(len(entries)))
-        tree_edges: list[tuple[int, int, float]] = []
-        match_biases: list[float] = []
-        all_have_targets = True
-        num_rounds = 0
-        llm_calls = 0
-        while len(active) > 1:
-            num_rounds += 1
-            round_pairs = [(active[k], active[k + 1]) for k in range(0, len(active) - 1, 2)]
-            next_round: list[int] = []
-            for i, j in round_pairs:
-                prompts = self._build_pair_prompts(entries[i][1], entries[j][1], effective_context=eff_ctx, nonce=nonce)
-                tops = [self.backend.query_top_logprobs(p, top_k=10, allowed_tokens=["A", "B"]) for p in prompts]
-                llm_calls += len(tops)
-                top_fwd = tops[0]
-                top_rev = tops[1] if len(tops) > 1 else None
-                z_ij, bias_ij, has_t, _, _, _, _ = _score_pair_from_logprobs(top_fwd, top_rev)
-                match_biases.append(bias_ij)
-                all_have_targets = all_have_targets and has_t
-                w_idx, l_idx = (i, j) if z_ij >= 0.0 else (j, i)
-                tree_edges.append((w_idx, l_idx, abs(z_ij)))
-                next_round.append(w_idx)
-            if len(active) % 2 == 1:
-                next_round.append(active[-1])
-            active = next_round
-        verdict = self._compute_tournament_verdict(
-            entries,
-            active[0],
-            tree_edges,
-            match_biases,
-            all_have_targets,
-            num_rounds,
-            llm_calls,
-            t0,
-            kwargs,
-        )
-        return self._handle_failure_snapshot(candidate, verdict, _entries=entries, **kwargs)
-
-    async def aevaluate(self, candidate: Any, **kwargs: Any) -> Verdict:
-        from logitgate.cache import lookup_cached_verdict
-
-        entries = _normalize_candidates(candidate)
-        eff_mode = self._resolve_effective_mode(len(entries))
-        eff_ctx = self._effective_context(kwargs)
-        await self._aensure_calibrated()
-        hit = lookup_cached_verdict(
-            self, candidate, gate_cache=self.cache, call_kwargs=kwargs
-        )
-        if hit is not None:
-            return self._handle_failure_snapshot(
-                candidate, hit, _is_cache_hit=True, **kwargs
-            )
-        t0 = time.perf_counter()
-        nonce = secrets.token_hex(8)
-        warm = _resolve_warm_prefix(self.warm_prefix, self.backend)
-
-        if eff_mode == "pairwise":
-            prompts = self._build_pair_prompts(entries[0][1], entries[1][1], effective_context=eff_ctx, nonce=nonce)
-            top_list = await self._aquery_prompts(
-                prompts, allowed_tokens=["A", "B"], top_k=10, warm_first=warm
-            )
-            verdict = self._compute_pairwise_verdict(entries, top_list, t0, kwargs)
-            return self._handle_failure_snapshot(candidate, verdict, _entries=entries, **kwargs)
-
-        if eff_mode == "round_robin":
-            n = len(entries)
-            pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
-            rr_prompts: list[str] = []
-            for i, j in pairs:
-                rr_prompts.extend(
-                    self._build_pair_prompts(entries[i][1], entries[j][1], effective_context=eff_ctx, nonce=nonce)
-                )
-            top_list = await self._aquery_prompts(
-                rr_prompts, allowed_tokens=["A", "B"], top_k=10, warm_first=warm
-            )
-            verdict = self._compute_round_robin_verdict(entries, pairs, top_list, t0, kwargs)
-            return self._handle_failure_snapshot(candidate, verdict, _entries=entries, **kwargs)
-
-        if eff_mode == "listwise":
-            slot_keys, prompts, perms = self._build_listwise_prompts(entries, effective_context=eff_ctx, nonce=nonce)
-            top_k = max(10, 2 * len(slot_keys))
-            top_list = await self._aquery_prompts(
-                prompts, allowed_tokens=slot_keys, top_k=top_k, warm_first=warm
-            )
-            verdict = self._compute_listwise_verdict(entries, slot_keys, perms, top_list, t0, kwargs)
-            return self._handle_failure_snapshot(candidate, verdict, _entries=entries, **kwargs)
-
-        # tournament
-        active = list(range(len(entries)))
-        tree_edges: list[tuple[int, int, float]] = []
-        match_biases: list[float] = []
-        all_have_targets = True
-        num_rounds = 0
-        llm_calls = 0
-        step = 2 if self.symmetric_debiasing else 1
-        warm_pending = warm
-        while len(active) > 1:
-            num_rounds += 1
-            round_pairs = [(active[k], active[k + 1]) for k in range(0, len(active) - 1, 2)]
-            round_prompts: list[str] = []
-            for i, j in round_pairs:
-                round_prompts.extend(
-                    self._build_pair_prompts(entries[i][1], entries[j][1], effective_context=eff_ctx, nonce=nonce)
-                )
-            round_tops = await self._aquery_prompts(
-                round_prompts, allowed_tokens=["A", "B"], top_k=10, warm_first=warm_pending
-            )
-            warm_pending = False
-            llm_calls += len(round_tops)
-            next_round: list[int] = []
-            for idx, (i, j) in enumerate(round_pairs):
-                top_fwd = round_tops[idx * step]
-                top_rev = round_tops[idx * step + 1] if step == 2 else None
-                z_ij, bias_ij, has_t, _, _, _, _ = _score_pair_from_logprobs(top_fwd, top_rev)
-                match_biases.append(bias_ij)
-                all_have_targets = all_have_targets and has_t
-                w_idx, l_idx = (i, j) if z_ij >= 0.0 else (j, i)
-                tree_edges.append((w_idx, l_idx, abs(z_ij)))
-                next_round.append(w_idx)
-            if len(active) % 2 == 1:
-                next_round.append(active[-1])
-            active = next_round
-        verdict = self._compute_tournament_verdict(
-            entries,
-            active[0],
-            tree_edges,
-            match_biases,
-            all_have_targets,
-            num_rounds,
-            llm_calls,
-            t0,
-            kwargs,
-        )
-        return self._handle_failure_snapshot(candidate, verdict, _entries=entries, **kwargs)
 
     @staticmethod
     def _to_result(entries: list[tuple[str, Any]], verdict: Verdict) -> BestOfNResult:
@@ -1033,24 +1446,13 @@ class RankGate(BaseGate):
             surviving_keys=surviving,
         )
 
-    def rank(self, candidates: Any, **kwargs: Any) -> BestOfNResult:
-        """Evaluates ``candidates`` and returns a structured `BestOfNResult`."""
-        entries = _normalize_candidates(candidates)
-        verdict = self.evaluate(candidates, **kwargs)
-        return self._to_result(entries, verdict)
-
-    async def arank(self, candidates: Any, **kwargs: Any) -> BestOfNResult:
-        """Async variant of `rank`."""
-        entries = _normalize_candidates(candidates)
-        verdict = await self.aevaluate(candidates, **kwargs)
-        return self._to_result(entries, verdict)
-
 
 def _tag_traces_with_key(traces: Sequence[LayerTrace], key: str) -> list[LayerTrace]:
     return [
         t.model_copy(update={"metadata": {**t.metadata, "candidate_key": key}})
         for t in traces
     ]
+
 
 def __getattr__(name: str) -> Any:
     if name == "BestOfNGate":
@@ -1064,9 +1466,11 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "BestOfNGate",
     "BestOfNResult",
+    "PairScore",
     "PermutationMode",
     "RankGate",
     "RankMode",
+    "RankResult",
     "_lazy_calibrate_async",
     "_lazy_calibrate_sync",
     "resolve_logit_backend",

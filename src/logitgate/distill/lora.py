@@ -1,25 +1,27 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import datetime
 import math
-import os
 import shlex
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from logitgate._io import atomic_write_text_nofollow
 from logitgate.backends.base import LogitBackend
 from logitgate.calibration.profile import CalibrationProfile
 from logitgate.debiasing.inversion import compile_binary_prompt
 from logitgate.distill._io import atomic_write_json_nofollow, read_json_object_nofollow
 from logitgate.distill.anchor_bank import DistilledAnchorBank, _load_generic_cases
 from logitgate.distill.bundle import DistillationBundle
-from logitgate.distill.meta_calibrator import LogitMetaCalibrator, fit_meta_calibrator
+from logitgate.distill.meta_calibrator import (
+    _probe_and_fit_meta_calibrator,
+)
 from logitgate.exceptions import BackendError, ConfigurationError
 
 _BINARY_SYS_PROMPT = "Respond with a single character only (A, B). Do not think or explain."
@@ -132,7 +134,14 @@ class LoRADistillManifest(BaseModel):
     @classmethod
     def load(cls, path: str | Path) -> LoRADistillManifest:
         data = read_json_object_nofollow(path, artifact_name="LoRADistillManifest")
-        return cls.model_validate(data)
+        try:
+            return cls.model_validate(data)
+        except ConfigurationError:
+            raise
+        except ValidationError as exc:
+            raise ConfigurationError(
+                f"Invalid LoRADistillManifest in '{path}': {exc}"
+            ) from exc
 
 
 def prepare_symmetric_lora_examples(
@@ -197,24 +206,58 @@ def prepare_symmetric_lora_examples(
     return examples
 
 
-def _write_text_nofollow(path: Path, content: str, *, mode: int = 0o644) -> None:
+_DEPLOYMENT_ARTIFACT_KEYS: tuple[str, ...] = (
+    "ollama_modelfile_path",
+    "vllm_launch_script_path",
+    "llamacpp_launch_script_path",
+    "vllm_cli_args",
+    "llamacpp_cli_args",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DeploymentArtifacts(Mapping[str, Any]):
+    """Paths and CLI launch arguments for BYO Ollama, vLLM, and llama.cpp serving."""
+
+    ollama_modelfile_path: str
+    vllm_launch_script_path: str
+    llamacpp_launch_script_path: str
+    vllm_cli_args: list[str]
+    llamacpp_cli_args: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ollama_modelfile_path": self.ollama_modelfile_path,
+            "vllm_launch_script_path": self.vllm_launch_script_path,
+            "llamacpp_launch_script_path": self.llamacpp_launch_script_path,
+            "vllm_cli_args": list(self.vllm_cli_args),
+            "llamacpp_cli_args": list(self.llamacpp_cli_args),
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        if key in _DEPLOYMENT_ARTIFACT_KEYS:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(_DEPLOYMENT_ARTIFACT_KEYS)
+
+    def __len__(self) -> int:
+        return len(_DEPLOYMENT_ARTIFACT_KEYS)
+
+
+def _write_text_nofollow(path: Path, content: str, *, mode: int = 0o644) -> Path:
     for anc in (path.parent, *path.parent.parents):
         if anc.exists() and anc.is_symlink():
             raise ConfigurationError(f"Refusing to write under symlinked directory: {anc}")
     if path.is_symlink():
         raise ConfigurationError(f"Refusing to write through symlink: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, mode)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            fd = -1
-            handle.write(content)
-            handle.flush()
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+    return atomic_write_text_nofollow(
+        path,
+        content,
+        artifact_name="deployment artifact",
+        mode=mode,
+    )
 
 
 def emit_deployment_manifests(
@@ -224,7 +267,7 @@ def emit_deployment_manifests(
     adapter_subdir: str = "adapter",
     ollama_base_model: str | None = None,
     lora_name: str = "logitgate-student",
-) -> dict[str, Any]:
+) -> DeploymentArtifacts:
     """Writes ready-to-run BYO serving configs for Ollama, vLLM, and llama.cpp."""
     out = Path(output_dir)
     adapter_path = out / adapter_subdir
@@ -238,7 +281,12 @@ def emit_deployment_manifests(
         f"ADAPTER ./{adapter_subdir}\n"
         f"PARAMETER temperature 0\n"
     )
-    _write_text_nofollow(modelfile_path, modelfile_body, mode=0o644)
+    atomic_write_text_nofollow(
+        modelfile_path,
+        modelfile_body,
+        artifact_name="Ollama Modelfile",
+        mode=0o644,
+    )
 
     vllm_args = [
         "vllm",
@@ -254,7 +302,12 @@ def emit_deployment_manifests(
         "set -euo pipefail\n"
         f"exec {' '.join(shlex.quote(a) for a in vllm_args)} \"$@\"\n"
     )
-    _write_text_nofollow(vllm_script_path, vllm_body, mode=0o755)
+    atomic_write_text_nofollow(
+        vllm_script_path,
+        vllm_body,
+        artifact_name="vLLM launch script",
+        mode=0o755,
+    )
 
     llamacpp_args = [
         "llama-server",
@@ -275,15 +328,20 @@ def emit_deployment_manifests(
         "shift\n"
         f"exec llama-server -m \"$BASE_GGUF\" --lora {shlex.quote(str(out / 'adapter.gguf'))} --port 8080 \"$@\"\n"
     )
-    _write_text_nofollow(llamacpp_script_path, llamacpp_body, mode=0o755)
+    atomic_write_text_nofollow(
+        llamacpp_script_path,
+        llamacpp_body,
+        artifact_name="llama.cpp launch script",
+        mode=0o755,
+    )
 
-    return {
-        "ollama_modelfile_path": str(modelfile_path),
-        "vllm_launch_script_path": str(vllm_script_path),
-        "llamacpp_launch_script_path": str(llamacpp_script_path),
-        "vllm_cli_args": vllm_args,
-        "llamacpp_cli_args": llamacpp_args,
-    }
+    return DeploymentArtifacts(
+        ollama_modelfile_path=str(modelfile_path),
+        vllm_launch_script_path=str(vllm_script_path),
+        llamacpp_launch_script_path=str(llamacpp_script_path),
+        vllm_cli_args=vllm_args,
+        llamacpp_cli_args=llamacpp_args,
+    )
 
 
 def _encode_prompt_ids(tokenizer: Any, system_prompt: str, user_prompt: str) -> list[int]:
@@ -487,36 +545,15 @@ def _resolve_torch_dtype(torch: Any, dtype: str, device: str) -> Any:
     return torch.float32
 
 
-def train_distillation_lora(
+def _load_base_model_and_tokenizer(
     base_model: str | Path | Any,
-    dataset: str | Path | Sequence[Any],
-    output_dir: str | Path,
     *,
-    tokenizer: Any = None,
-    config: LoRADistillConfig | None = None,
-    anchor_bank: DistilledAnchorBank | None = None,
-    teacher_labels: Mapping[str, bool] | None = None,
-    calibrate_alpha: float | None = 0.10,
-    ollama_base_model: str | None = None,
-    trust_remote_code: bool = False,
-) -> LoRADistillManifest:
-    """Architecture-agnostic BYO LoRA compiler targeting ``all-linear`` first-token log-odds.
-
-    Supports any HuggingFace causal LM checkpoint ID/path (Qwen, Llama, Gemma, Mistral, Phi, etc.)
-    or an already-loaded ``(model, tokenizer)`` pair for offline/air-gapped environments.
-    """
-    torch, transformers, peft_mod = _require_hf_deps(need_peft=True)
-    cfg = config or LoRADistillConfig()
-    out_dir = Path(output_dir)
-    for anc in (out_dir, out_dir.parent, *out_dir.parent.parents):
-        if anc.exists() and anc.is_symlink():
-            raise ConfigurationError(f"Refusing to write LoRA artifacts under symlink: {anc}")
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    torch.manual_seed(cfg.seed)
-    resolved_dev = _resolve_torch_device(torch, cfg.device)
-    resolved_dtype = _resolve_torch_dtype(torch, cfg.dtype, resolved_dev)
-
+    tokenizer: Any,
+    transformers: Any,
+    resolved_dtype: Any,
+    trust_remote_code: bool,
+) -> tuple[Any, Any, str]:
+    """Resolves a HuggingFace model ID/path or in-memory ``(model, tokenizer)`` pair."""
     if isinstance(base_model, (str, Path)):
         base_model_name = str(base_model)
         tok = tokenizer or transformers.AutoTokenizer.from_pretrained(
@@ -528,50 +565,55 @@ def train_distillation_lora(
             torch_dtype=resolved_dtype,
             trust_remote_code=trust_remote_code,
         )
-    else:
-        if tokenizer is None:
-            raise ConfigurationError(
-                "When passing an in-memory model object to train_distillation_lora, tokenizer=... is required."
-            )
-        mdl = base_model
-        tok = tokenizer
-        base_model_name = str(
-            getattr(getattr(mdl, "config", None), "_name_or_path", None) or "in-memory-causal-lm"
+        return mdl, tok, base_model_name
+
+    if tokenizer is None:
+        raise ConfigurationError(
+            "When passing an in-memory model object to train_distillation_lora, tokenizer=... is required."
         )
-
-    examples = prepare_symmetric_lora_examples(
-        dataset,
-        anchor_bank=anchor_bank,
-        teacher_labels=teacher_labels,
+    base_model_name = str(
+        getattr(getattr(base_model, "config", None), "_name_or_path", None) or "in-memory-causal-lm"
     )
+    return base_model, tokenizer, base_model_name
 
-    lora_cfg = peft_mod.LoraConfig(
-        task_type=peft_mod.TaskType.CAUSAL_LM,
-        r=cfg.rank,
-        lora_alpha=cfg.lora_alpha,
-        lora_dropout=cfg.lora_dropout,
-        target_modules=cfg.target_modules,
-        bias="none",
+
+def _encode_lora_dataset(
+    examples: Sequence[SymmetricLoRAExample],
+    tokenizer: Any,
+    *,
+    max_seq_len: int,
+) -> tuple[list[tuple[list[int], list[int]]], int]:
+    """Encodes symmetric first-token SFT examples into ``(input_ids, labels)`` pairs."""
+    id_a = _resolve_single_token_id(tokenizer, "A")
+    id_b = _resolve_single_token_id(tokenizer, "B")
+    pad_id = int(
+        getattr(tokenizer, "pad_token_id", None) or getattr(tokenizer, "eos_token_id", None) or 0
     )
-    peft_model = peft_mod.get_peft_model(mdl, lora_cfg)
-    peft_model.to(resolved_dev)
-    peft_model.train()
-
-    id_a = _resolve_single_token_id(tok, "A")
-    id_b = _resolve_single_token_id(tok, "B")
-    pad_id = int(getattr(tok, "pad_token_id", None) or getattr(tok, "eos_token_id", None) or 0)
 
     encoded_samples: list[tuple[list[int], list[int]]] = []
     for ex in examples:
-        prompt_ids = _encode_prompt_ids(tok, ex.system_prompt, ex.user_prompt)
-        if len(prompt_ids) >= cfg.max_seq_len:
+        prompt_ids = _encode_prompt_ids(tokenizer, ex.system_prompt, ex.user_prompt)
+        if len(prompt_ids) >= max_seq_len:
             # Keep tail containing the decision mapping and candidate suffix.
-            prompt_ids = prompt_ids[-(cfg.max_seq_len - 1) :]
+            prompt_ids = prompt_ids[-(max_seq_len - 1) :]
         target_id = id_a if ex.target_token == "A" else id_b
         seq_ids = [*prompt_ids, target_id]
         seq_labels = [-100] * len(prompt_ids) + [target_id]
         encoded_samples.append((seq_ids, seq_labels))
+    return encoded_samples, pad_id
 
+
+def _run_sft_loop(
+    peft_model: Any,
+    encoded_samples: Sequence[tuple[list[int], list[int]]],
+    *,
+    pad_id: int,
+    cfg: LoRADistillConfig,
+    torch: Any,
+    resolved_dev: str,
+    base_model_name: str,
+) -> list[float]:
+    """Runs first-token symmetric SFT with gradient accumulation and gradient clipping."""
     trainable_params = [p for p in peft_model.parameters() if p.requires_grad]
     if not trainable_params:
         raise ConfigurationError(
@@ -631,96 +673,149 @@ def train_distillation_lora(
     del optimizer
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+    return step_losses
+
+
+def _calibrate_post_lora_adapter(
+    peft_model: Any,
+    tokenizer: Any,
+    raw_items: Sequence[dict[str, Any]],
+    *,
+    base_model_name: str,
+    adapter_dir: Path,
+    out_dir: Path,
+    resolved_dev: str,
+    anchor_bank: DistilledAnchorBank | None,
+    teacher_labels: Mapping[str, bool] | None,
+    calibrate_alpha: float | None,
+) -> tuple[str | None, str | None]:
+    """Fits post-LoRA ``LogitMetaCalibrator`` and ``CalibrationProfile`` in a single inference pass."""
+    if len(raw_items) < 10:
+        return None, None
+
+    hf_backend = HuggingFaceLogitBackend(
+        peft_model,
+        tokenizer,
+        model_name=base_model_name,
+        lora_path=str(adapter_dir),
+        device=resolved_dev,
+    )
+    meta_cal, lo_samples = _probe_and_fit_meta_calibrator(
+        hf_backend,
+        raw_items,
+        model=base_model_name,
+        anchor_bank=anchor_bank,
+        teacher_labels=teacher_labels,
+        target_risk_alpha=calibrate_alpha,
+    )
+    prof = CalibrationProfile.from_log_odds_samples(
+        lo_samples,
+        target_risk_alpha=calibrate_alpha,
+        model=base_model_name,
+        backend="hf-lora",
+    )
+    prof_path = out_dir / "calibration_profile.json"
+    prof.save(prof_path)
+
+    bundle = DistillationBundle(
+        student_model=base_model_name,
+        anchor_bank=anchor_bank,
+        meta_calibrator=meta_cal,
+        profile=prof,
+    )
+    b_path = out_dir / "distillation_bundle.json"
+    bundle.save(b_path)
+    return str(b_path), str(prof_path)
+
+
+def train_distillation_lora(
+    base_model: str | Path | Any,
+    dataset: str | Path | Sequence[Any],
+    output_dir: str | Path,
+    *,
+    tokenizer: Any = None,
+    config: LoRADistillConfig | None = None,
+    anchor_bank: DistilledAnchorBank | None = None,
+    teacher_labels: Mapping[str, bool] | None = None,
+    calibrate_alpha: float | None = 0.10,
+    ollama_base_model: str | None = None,
+    trust_remote_code: bool = False,
+) -> LoRADistillManifest:
+    """Architecture-agnostic BYO LoRA compiler targeting ``all-linear`` first-token log-odds.
+
+    Supports any HuggingFace causal LM checkpoint ID/path (Qwen, Llama, Gemma, Mistral, Phi, etc.)
+    or an already-loaded ``(model, tokenizer)`` pair for offline/air-gapped environments.
+    """
+    torch, transformers, peft_mod = _require_hf_deps(need_peft=True)
+    cfg = config or LoRADistillConfig()
+    out_dir = Path(output_dir)
+    for anc in (out_dir, out_dir.parent, *out_dir.parent.parents):
+        if anc.exists() and anc.is_symlink():
+            raise ConfigurationError(f"Refusing to write LoRA artifacts under symlink: {anc}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    torch.manual_seed(cfg.seed)
+    resolved_dev = _resolve_torch_device(torch, cfg.device)
+    resolved_dtype = _resolve_torch_dtype(torch, cfg.dtype, resolved_dev)
+
+    mdl, tok, base_model_name = _load_base_model_and_tokenizer(
+        base_model,
+        tokenizer=tokenizer,
+        transformers=transformers,
+        resolved_dtype=resolved_dtype,
+        trust_remote_code=trust_remote_code,
+    )
+    examples = prepare_symmetric_lora_examples(
+        dataset,
+        anchor_bank=anchor_bank,
+        teacher_labels=teacher_labels,
+    )
+
+    lora_cfg = peft_mod.LoraConfig(
+        task_type=peft_mod.TaskType.CAUSAL_LM,
+        r=cfg.rank,
+        lora_alpha=cfg.lora_alpha,
+        lora_dropout=cfg.lora_dropout,
+        target_modules=cfg.target_modules,
+        bias="none",
+    )
+    peft_model = peft_mod.get_peft_model(mdl, lora_cfg)
+    peft_model.to(resolved_dev)
+    peft_model.train()
+
+    encoded_samples, pad_id = _encode_lora_dataset(
+        examples,
+        tok,
+        max_seq_len=cfg.max_seq_len,
+    )
+    step_losses = _run_sft_loop(
+        peft_model,
+        encoded_samples,
+        pad_id=pad_id,
+        cfg=cfg,
+        torch=torch,
+        resolved_dev=resolved_dev,
+        base_model_name=base_model_name,
+    )
+
     peft_model.eval()
     adapter_dir = out_dir / "adapter"
     adapter_dir.mkdir(parents=True, exist_ok=True)
     peft_model.save_pretrained(str(adapter_dir))
 
-    # Fit post-LoRA CalibrationProfile + LogitMetaCalibrator if >= 10 items are present.
     raw_items = _load_generic_cases(dataset)
-    bundle_path_str: str | None = None
-    profile_path_str: str | None = None
-    if len(raw_items) >= 10:
-        hf_backend = HuggingFaceLogitBackend(
-            peft_model,
-            tok,
-            model_name=base_model_name,
-            lora_path=str(adapter_dir),
-            device=resolved_dev,
-        )
-        meta_cal: LogitMetaCalibrator = fit_meta_calibrator(
-            hf_backend,
-            raw_items,
-            model=base_model_name,
-            anchor_bank=anchor_bank,
-            teacher_labels=teacher_labels,
-            target_risk_alpha=calibrate_alpha,
-        )
-        # Also fit a standard scalar CalibrationProfile for drop-in profile compatibility.
-        from logitgate.debiasing.softmax import compute_binary_log_odds
-
-        lo_samples: list[tuple[float, float, int]] = []
-        for row in raw_items:
-            p_fwd = compile_binary_prompt(
-                rubric=row["rubric"],
-                candidate=row["candidate"],
-                pass_token="A",
-                fail_token="B",
-                query_first=True,
-                anchor_block=(
-                    anchor_bank.format_anchor_block(row["rubric"], row["candidate"])
-                    if anchor_bank is not None
-                    else None
-                ),
-            )
-            p_rev = compile_binary_prompt(
-                rubric=row["rubric"],
-                candidate=row["candidate"],
-                pass_token="B",
-                fail_token="A",
-                query_first=True,
-                anchor_block=(
-                    anchor_bank.format_anchor_block(row["rubric"], row["candidate"])
-                    if anchor_bank is not None
-                    else None
-                ),
-            )
-            lf, _ = compute_binary_log_odds(
-                hf_backend.query_top_logprobs(p_fwd, top_k=10, allowed_tokens=["A", "B"]),
-                pass_token="A",
-                fail_token="B",
-            )
-            lr, _ = compute_binary_log_odds(
-                hf_backend.query_top_logprobs(p_rev, top_k=10, allowed_tokens=["A", "B"]),
-                pass_token="B",
-                fail_token="A",
-            )
-            lbl = (
-                bool(teacher_labels[row["id"]])
-                if teacher_labels is not None and row["id"] in teacher_labels
-                else bool(row["expected"])
-            )
-            lo_samples.append((lf, lr, 1 if lbl else 0))
-
-        prof = CalibrationProfile.from_log_odds_samples(
-            lo_samples,
-            target_risk_alpha=calibrate_alpha,
-            model=base_model_name,
-            backend="hf-lora",
-        )
-        prof_path = out_dir / "calibration_profile.json"
-        prof.save(prof_path)
-        profile_path_str = str(prof_path)
-
-        bundle = DistillationBundle(
-            student_model=base_model_name,
-            anchor_bank=anchor_bank,
-            meta_calibrator=meta_cal,
-            profile=prof,
-        )
-        b_path = out_dir / "distillation_bundle.json"
-        bundle.save(b_path)
-        bundle_path_str = str(b_path)
+    bundle_path_str, profile_path_str = _calibrate_post_lora_adapter(
+        peft_model,
+        tok,
+        raw_items,
+        base_model_name=base_model_name,
+        adapter_dir=adapter_dir,
+        out_dir=out_dir,
+        resolved_dev=resolved_dev,
+        anchor_bank=anchor_bank,
+        teacher_labels=teacher_labels,
+        calibrate_alpha=calibrate_alpha,
+    )
 
     deploy_info = emit_deployment_manifests(
         out_dir,
@@ -733,11 +828,11 @@ def train_distillation_lora(
         adapter_dir=str(adapter_dir),
         bundle_path=bundle_path_str,
         profile_path=profile_path_str,
-        ollama_modelfile_path=deploy_info["ollama_modelfile_path"],
-        vllm_launch_script_path=deploy_info["vllm_launch_script_path"],
-        llamacpp_launch_script_path=deploy_info["llamacpp_launch_script_path"],
-        vllm_cli_args=deploy_info["vllm_cli_args"],
-        llamacpp_cli_args=deploy_info["llamacpp_cli_args"],
+        ollama_modelfile_path=deploy_info.ollama_modelfile_path,
+        vllm_launch_script_path=deploy_info.vllm_launch_script_path,
+        llamacpp_launch_script_path=deploy_info.llamacpp_launch_script_path,
+        vllm_cli_args=deploy_info.vllm_cli_args,
+        llamacpp_cli_args=deploy_info.llamacpp_cli_args,
         num_training_examples=len(encoded_samples),
         epochs=cfg.epochs,
         rank=cfg.rank,

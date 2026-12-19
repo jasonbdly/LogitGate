@@ -203,7 +203,7 @@ def evaluate_binary(
             evaluator: Cascade | BaseGate
             if mode == "cascade":
                 evaluator = Cascade(
-                    rubric=item.rubric, backend=backend, model=model, save_failures=False
+                    rubric=item.rubric, backend=backend, model=model, save_on_fail=False
                 )
             elif mode == "logit":
                 evaluator = LogitGate(

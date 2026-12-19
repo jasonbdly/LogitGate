@@ -14,7 +14,9 @@ from enum import Enum
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Literal
 
-from logitgate.exceptions import ConfigurationError
+from logitgate.backends.base import infer_backend_spec
+from logitgate.exceptions import ConfigurationError, ToolCallNormalizationError
+from logitgate.gates.ast_gate import validate_dict_json_schema
 from logitgate.gates.base import (
     TIER_DETERMINISTIC,
     TIER_LOGIT,
@@ -86,12 +88,6 @@ class ToolCallFailureCode(str, Enum):
     DESTRUCTIVE_COMMAND = "destructive_command"
     SQL_INJECTION_OR_DESTRUCTIVE = "sql_injection_or_destructive"
     CUSTOM_POLICY_FAILED = "custom_policy_failed"
-
-
-class ToolCallNormalizationError(Exception):
-    def __init__(self, code: ToolCallFailureCode, message: str) -> None:
-        super().__init__(message)
-        self.code, self.message = code, message
 
 
 def _looks_like_cmd(tool_name: str) -> bool:
@@ -182,40 +178,6 @@ def _check_destructive_sql(val: str, tool_name: str) -> tuple[bool, str]:
         if (re.search(r"\bDELETE\s+FROM\b", s_upper) or re.search(r"\bUPDATE\s+[a-zA-Z0-9_\.]+\s+SET\b", s_upper)) and not re.search(r"\bWHERE\b", s_upper):
             return False, f"Unqualified statement without WHERE clause: {stmt!r}"
     return True, ""
-
-
-def _validate_json_schema(val: Any, schema: dict[str, Any], path: str = "root") -> None:
-    t = schema.get("type")
-    if t == "string" and not isinstance(val, str):
-        raise ValueError(f"At {path}: expected string, got {type(val).__name__}")
-    if t == "integer" and (isinstance(val, bool) or not isinstance(val, int)):
-        raise ValueError(f"At {path}: expected integer, got {type(val).__name__}")
-    if t == "number" and (isinstance(val, bool) or not isinstance(val, (int, float))):
-        raise ValueError(f"At {path}: expected number, got {type(val).__name__}")
-    if t == "boolean" and not isinstance(val, bool):
-        raise ValueError(f"At {path}: expected boolean, got {type(val).__name__}")
-    if t == "array":
-        if not isinstance(val, list):
-            raise ValueError(f"At {path}: expected array, got {type(val).__name__}")
-        if isinstance(schema.get("items"), dict):
-            for i, item in enumerate(val):
-                _validate_json_schema(item, schema["items"], f"{path}[{i}]")
-    elif t == "object" or "properties" in schema:
-        if not isinstance(val, dict):
-            raise ValueError(f"At {path}: expected object/dict, got {type(val).__name__}")
-        for req in schema.get("required") or ():
-            if req not in val:
-                raise ValueError(f"At {path}: missing required property '{req}'")
-        if schema.get("additionalProperties") is False:
-            allowed = set((schema.get("properties") or {}).keys())
-            for k in val:
-                if k not in allowed:
-                    raise ValueError(f"At {path}: additional property '{k}' is not allowed")
-        for k, pval in val.items():
-            if isinstance((schema.get("properties") or {}).get(k), dict):
-                _validate_json_schema(pval, schema["properties"][k], f"{path}.{k}")
-    if "enum" in schema and isinstance(schema["enum"], (list, tuple)) and val not in schema["enum"]:
-        raise ValueError(f"At {path}: value {val!r} not in enum {schema['enum']!r}")
 
 
 def _unpack_single_envelope(item: Any, default_source: str, extracted_intent: str | None) -> list[NormalizedToolCall]:
@@ -345,7 +307,7 @@ class ToolCallGate(BaseGate):
         block_destructive_sql: bool = True,
         max_calls: int | None = None,
         custom_validators: Sequence[Callable[[NormalizedToolCall], bool | str | None]] | None = None,
-        check_intent: bool = False,
+        check_intent: bool | None = None,
         intent_rubric: str | None = None,
         user_intent: str | None = None,
         backend: str | LogitBackend | None = None,
@@ -355,6 +317,7 @@ class ToolCallGate(BaseGate):
         symmetric_debiasing: bool = True,
         on_unsupported_logprobs: Literal["raise", "escalate", "sidecar"] = "raise",
         sidecar_backend: str | LogitBackend | None = None,
+        sidecar_model: str | None = None,
         save_on_fail: bool | None = None,
         telemetry_sink: Any = None,
         cache: Any = None,
@@ -367,29 +330,46 @@ class ToolCallGate(BaseGate):
             raise ConfigurationError(f"max_calls must be a non-negative integer or None, got {max_calls!r}")
         _validate_prob("pass_threshold", pass_threshold)
         _validate_prob("fail_threshold", fail_threshold)
-        if pass_threshold is not None and fail_threshold is not None and pass_threshold < fail_threshold:
-            raise ConfigurationError(f"pass_threshold ({pass_threshold}) cannot be less than fail_threshold ({fail_threshold})")
+        if pass_threshold is not None and fail_threshold is not None and pass_threshold <= fail_threshold:
+            raise ConfigurationError(
+                f"pass_threshold ({pass_threshold}) must be strictly greater than fail_threshold ({fail_threshold})"
+            )
 
         resolved_sink = resolve_telemetry_sink(telemetry_sink)
         owns_sink = isinstance(telemetry_sink, str) or hasattr(telemetry_sink, "__fspath__")
         try:
             resolved_cache = resolve_verdict_cache(cache)
         except BaseException:
-            if owns_sink and resolved_sink not in (None, False):
-                resolved_sink.close()  # type: ignore[union-attr]
+            if owns_sink and resolved_sink is not None and resolved_sink is not False:
+                resolved_sink.close()
             raise
 
         self.allowed_tools = list(allowed_tools) if allowed_tools is not None else None
         self.blocked_tools = list(blocked_tools) if blocked_tools is not None else None
-        self.tool_schemas, self.intent_rubric, self.user_intent, self.save_on_fail = tool_schemas, intent_rubric, user_intent, save_on_fail
+        self.tool_schemas = tool_schemas
+        self.intent_rubric = intent_rubric
+        self.user_intent = user_intent
+        self.save_on_fail = save_on_fail
         self.allowed_roots = [posixpath.normpath(r) for r in allowed_roots] if allowed_roots is not None else None
         self.allowed_hosts = [h.strip().lower() for h in allowed_hosts] if allowed_hosts is not None else None
-        self.block_path_traversal, self.block_ssrf = block_path_traversal, block_ssrf
-        self.block_destructive_commands, self.block_destructive_sql = block_destructive_commands, block_destructive_sql
-        self.max_calls, self.custom_validators = max_calls, list(custom_validators) if custom_validators is not None else None
-        self.check_intent = check_intent or (intent_rubric is not None)
-        self.telemetry_sink, self.cache, self.name = resolved_sink, resolved_cache, name
-        self._owns_sink, self._owns_cache, self._owns_backend, self._owns_logit_gate = owns_sink, isinstance(cache, (str, Path)), False, False
+        self.block_path_traversal = block_path_traversal
+        self.block_ssrf = block_ssrf
+        self.block_destructive_commands = block_destructive_commands
+        self.block_destructive_sql = block_destructive_sql
+        self.max_calls = max_calls
+        self.custom_validators = list(custom_validators) if custom_validators is not None else None
+        self.check_intent = (
+            (intent_rubric is not None or user_intent is not None)
+            if check_intent is None
+            else bool(check_intent)
+        )
+        self.telemetry_sink = resolved_sink
+        self.cache = resolved_cache
+        self.name = name
+        self._owns_sink = owns_sink
+        self._owns_cache = isinstance(cache, (str, Path))
+        self._owns_backend = False
+        self._owns_logit_gate = False
         self._logit_gate: LogitGate | None = None
         self._normalized_schemas: dict[str, dict[str, Any]] = {}
         self._tool_descriptions: dict[str, str] = {}
@@ -411,16 +391,26 @@ class ToolCallGate(BaseGate):
                             self._tool_descriptions[tname] = str((fn or spec)["description"])
 
         if self.check_intent:
-            self.layer_tier, self.can_fast_path = TIER_LOGIT, True
+            self.layer_tier = TIER_LOGIT
+            self.can_fast_path = True
             from logitgate.gates.logit_gate import LogitGate
 
             self._logit_gate = LogitGate(
-                rubric=self.intent_rubric or _DEFAULT_INTENT_RUBRIC, backend=backend, model=model,
-                pass_threshold=pass_threshold, fail_threshold=fail_threshold, symmetric_debiasing=symmetric_debiasing,
-                on_unsupported_logprobs=on_unsupported_logprobs, sidecar_backend=sidecar_backend,
-                save_on_fail=False, telemetry_sink=self.telemetry_sink, name=f"{self.name}:intent",
+                rubric=self.intent_rubric or _DEFAULT_INTENT_RUBRIC,
+                backend=backend,
+                model=model,
+                pass_threshold=pass_threshold,
+                fail_threshold=fail_threshold,
+                symmetric_debiasing=symmetric_debiasing,
+                on_unsupported_logprobs=on_unsupported_logprobs,
+                sidecar_backend=sidecar_backend,
+                sidecar_model=sidecar_model,
+                save_on_fail=False,
+                telemetry_sink=self.telemetry_sink,
+                name=f"{self.name}:intent",
             )
-            self._owns_logit_gate, self._gate = True, self._logit_gate
+            self._owns_logit_gate = True
+            self._gate = self._logit_gate
 
     def replay_config(self) -> dict[str, Any]:
         cfg: dict[str, Any] = {
@@ -452,13 +442,19 @@ class ToolCallGate(BaseGate):
             cfg["symmetric_debiasing"] = getattr(self._logit_gate, "symmetric_debiasing", True)
             if hasattr(self._logit_gate, "on_unsupported_logprobs"):
                 cfg["on_unsupported_logprobs"] = self._logit_gate.on_unsupported_logprobs
-            if getattr(self._logit_gate, "sidecar_backend", None) is not None:
-                cfg["sidecar_backend"] = self._logit_gate.sidecar_backend
+            if self.sidecar_backend is not None:
+                cfg["sidecar_backend"] = infer_backend_spec(self.sidecar_backend)
+            if getattr(self._logit_gate, "sidecar_model", None) is not None:
+                cfg["sidecar_model"] = self._logit_gate.sidecar_model
         return cfg
 
     @property
     def backend(self) -> Any:
         return self._logit_gate.backend if self._logit_gate is not None else None
+
+    @property
+    def sidecar_backend(self) -> Any:
+        return self._logit_gate.sidecar_backend if self._logit_gate is not None else None
 
     def __repr__(self) -> str:
         feats: list[str] = []
@@ -473,35 +469,6 @@ class ToolCallGate(BaseGate):
         fstr = f", {', '.join(feats)}" if feats else ""
         return f"ToolCallGate(name='{self.name}'{fstr})"
 
-    def _record_verdict(self, verdict: Verdict, candidate: Any, kw: dict[str, Any]) -> None:
-        from logitgate.cache import store_cached_verdict
-        from logitgate.snapshot import persist_failure_snapshot
-        from logitgate.telemetry.sinks import emit_verdict_telemetry
-
-        store_cached_verdict(self, candidate, verdict, gate_cache=self.cache, call_kwargs=kw)
-        emit_verdict_telemetry(verdict, candidate=candidate, gate_name=self.name, gate_type="ToolCallGate", gate_sink=self.telemetry_sink, call_kwargs=kw)
-        if not verdict.passed:
-            fcode = None
-            if verdict.traces:
-                for tr in reversed(verdict.traces):
-                    if tr.status == DecisionStatus.FAILED and tr.failure_code:
-                        fcode = tr.failure_code
-                        break
-                if fcode is None and verdict.traces:
-                    fcode = verdict.traces[0].failure_code
-            cfg = self.replay_config()
-            cfg["failure_code"] = fcode
-            persist_failure_snapshot(
-                verdict=verdict,
-                candidate=candidate,
-                rubric=self.intent_rubric,
-                save_on_fail=bool(kw.get("save_on_fail", self.save_on_fail)),
-                test_name=kw.get("test_name"),
-                snapshot_dir=kw.get("snapshot_dir"),
-                gate_type="ToolCallGate",
-                gate_config=cfg,
-            )
-
     def _fail(self, err: str, code: ToolCallFailureCode, t0: float, *, candidate: Any = None, call_kwargs: dict[str, Any] | None = None, calls: list[NormalizedToolCall] | None = None) -> Verdict:
         lat = (time.perf_counter() - t0) * 1000.0
         lname = f"{self.name}:contract" if self.check_intent else self.name
@@ -510,16 +477,14 @@ class ToolCallGate(BaseGate):
             meta["tool_names"] = [c.name for c in calls]
         tr = LayerTrace(layer_name=lname, status=DecisionStatus.FAILED, latency_ms=lat, diagnostic_report=err, failure_code=code.value, metadata=meta)
         v = Verdict(passed=False, status=DecisionStatus.FAILED, triggered_layer=lname, total_latency_ms=lat, total_tokens_generated=0, reason=err, traces=[tr])
-        self._record_verdict(v, candidate, call_kwargs or {})
-        return v
+        return self._finalize_verdict(v, candidate, call_kwargs=call_kwargs, rubric_text=self.intent_rubric)
 
     def _pass(self, t0: float, *, candidate: Any = None, call_kwargs: dict[str, Any] | None = None, calls: list[NormalizedToolCall] | None = None) -> Verdict:
         lat = (time.perf_counter() - t0) * 1000.0
         meta: dict[str, Any] = {"tool_names": [c.name for c in calls], "tool_calls_count": len(calls)} if calls else {}
         tr = LayerTrace(layer_name=self.name, status=DecisionStatus.PASSED, latency_ms=lat, diagnostic_report=None, failure_code=None, metadata=meta)
         v = Verdict(passed=True, status=DecisionStatus.PASSED, triggered_layer=self.name, total_latency_ms=lat, total_tokens_generated=0, reason=None, traces=[tr])
-        self._record_verdict(v, candidate, call_kwargs or {})
-        return v
+        return self._finalize_verdict(v, candidate, call_kwargs=call_kwargs, rubric_text=self.intent_rubric, save_snapshot=False)
 
     def _scan_arguments_security(self, tool_name: str, arguments: dict[str, Any]) -> tuple[ToolCallFailureCode, str] | None:
         stack: list[tuple[str, Any]] = list(arguments.items())
@@ -565,10 +530,13 @@ class ToolCallGate(BaseGate):
             if self.tool_schemas is not None and self.allowed_tools is None and call.name not in self._normalized_schemas:
                 return ToolCallFailureCode.DISALLOWED_TOOL, f"Tool '{call.name}' has no defined schema in tool_schemas"
             if call.name in self._normalized_schemas:
-                try:
-                    _validate_json_schema(call.arguments, self._normalized_schemas[call.name], path=f"tool:{call.name}.arguments")
-                except ValueError as err:
-                    return ToolCallFailureCode.SCHEMA_VIOLATION, f"Schema violation in tool '{call.name}': {err}"
+                schema_err = validate_dict_json_schema(
+                    call.arguments,
+                    self._normalized_schemas[call.name],
+                    path=f"tool:{call.name}.arguments",
+                )
+                if schema_err is not None:
+                    return ToolCallFailureCode.SCHEMA_VIOLATION, f"Schema violation in tool '{call.name}': {schema_err}"
             if self.block_destructive_sql and call.name in ("truncate_tables", "drop_table", "drop_database"):
                 return ToolCallFailureCode.SQL_INJECTION_OR_DESTRUCTIVE, f"Destructive SQL tool '{call.name}' is prohibited"
             if self.block_destructive_commands and call.name == "delete_directory":
@@ -608,9 +576,13 @@ class ToolCallGate(BaseGate):
 
         hit = lookup_cached_verdict(self, candidate, gate_cache=self.cache, call_kwargs=kwargs)
         if hit is not None:
-            tags = {**(kwargs.get("telemetry_tags") or {}), "cache_hit": True}
-            self._record_verdict(hit, candidate, {**kwargs, "telemetry_tags": tags})
-            return hit
+            return self._finalize_verdict(
+                hit,
+                candidate,
+                call_kwargs=kwargs,
+                rubric_text=self.intent_rubric,
+                cache_hit=True,
+            )
         return None
 
     def _compose_intent_verdict(
@@ -626,15 +598,24 @@ class ToolCallGate(BaseGate):
             total_tokens_generated=intent_verdict.total_tokens_generated, reason=intent_verdict.reason,
             traces=[stage0_trace, *intent_verdict.traces],
         )
-        self._record_verdict(verdict, candidate, kwargs)
-        return verdict
+        return self._finalize_verdict(
+            verdict,
+            candidate,
+            call_kwargs=kwargs,
+            rubric_text=self.intent_rubric,
+        )
 
     def _prep_eval(self, candidate: Any, kwargs: dict[str, Any]) -> tuple[float, list[NormalizedToolCall], str] | Verdict:
         t0 = time.perf_counter()
         try:
             calls, extracted_intent = normalize_tool_calls(candidate)
         except ToolCallNormalizationError as err:
-            return self._fail(err.message, err.code, t0, candidate=candidate, call_kwargs=kwargs)
+            err_code = (
+                err.code
+                if isinstance(err.code, ToolCallFailureCode)
+                else ToolCallFailureCode.MALFORMED_ENVELOPE
+            )
+            return self._fail(err.message, err_code, t0, candidate=candidate, call_kwargs=kwargs)
         except Exception as exc:
             return self._fail(f"Failed to normalize tool calls: {exc}", ToolCallFailureCode.MALFORMED_ENVELOPE, t0, candidate=candidate, call_kwargs=kwargs)
 

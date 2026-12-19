@@ -3,14 +3,36 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-from logitgate.backends.recurrent import _parse_cuda_device_index
 from logitgate.debiasing.inversion import render_candidate
 from logitgate.debiasing.permutation import (
     DebiasedLogitResult,
     SurfaceTokenMap,
     compute_symmetric_debiased_verdict,
 )
-from logitgate.hardware.memory_guard import PCIeSpilloverGuard
+from logitgate.hardware.memory_guard import PCIeSpilloverGuard, parse_cuda_device_index
+
+
+def _broadcast_past_key_values(past_kv: Any, batch_size: int = 2) -> Any:
+    """Broadcasts a batch-size-1 KV cache across ``batch_size`` parallel suffix branches."""
+    if hasattr(past_kv, "batch_repeat_interleave"):
+        return past_kv.batch_repeat_interleave(batch_size)
+    if isinstance(past_kv, tuple):
+        return tuple(
+            (
+                (
+                    k.expand(batch_size, *([-1] * (k.ndim - 1))).contiguous()
+                    if hasattr(k, "expand") and k.ndim > 0
+                    else k
+                ),
+                (
+                    v.expand(batch_size, *([-1] * (v.ndim - 1))).contiguous()
+                    if hasattr(v, "expand") and v.ndim > 0
+                    else v
+                ),
+            )
+            for k, v in past_kv
+        )
+    return past_kv
 
 
 class PrefixBroadcastLogitEvaluator:
@@ -39,6 +61,9 @@ class PrefixBroadcastLogitEvaluator:
             except (ImportError, AttributeError):
                 self.device = "cpu"
         self._lock = threading.RLock()
+        self.spillover_guard = PCIeSpilloverGuard(
+            device_index=parse_cuda_device_index(self.device)
+        )
 
     @staticmethod
     def build_inverted_prefix_and_suffixes(
@@ -106,8 +131,7 @@ class PrefixBroadcastLogitEvaluator:
             candidate_output=candidate_output,
         )
 
-        guard = PCIeSpilloverGuard(device_index=_parse_cuda_device_index(self.device))
-        with self._lock, torch.inference_mode(), guard.guard_forward_pass():
+        with self._lock, torch.inference_mode(), self.spillover_guard.guard_forward_pass():
             # Step 1: Single prefill over shared prefix
             encoded_prefix = self.tokenizer.encode(
                 prefix_str, add_special_tokens=True, return_tensors="pt"
@@ -143,26 +167,7 @@ class PrefixBroadcastLogitEvaluator:
             )
 
             # Step 3: Broadcast past_key_values across batch dimension (B=1 -> B=2)
-            if hasattr(past_kv, "batch_repeat_interleave"):
-                expanded_kv = past_kv.batch_repeat_interleave(2)
-            elif isinstance(past_kv, tuple):
-                expanded_kv = tuple(
-                    (
-                        (
-                            k.expand(2, *([-1] * (k.ndim - 1))).contiguous()
-                            if hasattr(k, "expand") and k.ndim > 0
-                            else k
-                        ),
-                        (
-                            v.expand(2, *([-1] * (v.ndim - 1))).contiguous()
-                            if hasattr(v, "expand") and v.ndim > 0
-                            else v
-                        ),
-                    )
-                    for k, v in past_kv
-                )
-            else:
-                expanded_kv = past_kv
+            expanded_kv = _broadcast_past_key_values(past_kv, batch_size=2)
 
             # Step 4: Evaluate both suffixes in parallel
             suffix_out = self.model(

@@ -109,7 +109,7 @@ def test_score_gate_expected_value() -> None:
         rubric="Rate overall quality 1-5",
         min_score=1,
         max_score=5,
-        threshold=4.0,
+        pass_threshold=4.0,
         backend=backend,
     )
     verdict = gate.evaluate("Good artifact")
@@ -151,7 +151,7 @@ def test_logit_gate_batch_evaluate_prefix_cache_sharing() -> None:
     ]
     candidate = "def process_data(payload: dict) -> dict:\n    '''Process data docstring.'''\n    return payload"
 
-    verdicts = gate.evaluate_batch(candidate, rubrics)
+    verdicts = gate.evaluate_rubrics(candidate, rubrics)
     assert len(verdicts) == 3
     assert len(stub.prompt_log) == 6
 
@@ -179,7 +179,7 @@ async def test_logit_gate_batch_aevaluate_prefix_cache_sharing() -> None:
     ]
     candidate = "def run() -> None:\n    '''Run system.'''\n    pass"
 
-    verdicts = await gate.aevaluate_batch(candidate, rubrics)
+    verdicts = await gate.aevaluate_rubrics(candidate, rubrics)
     assert len(verdicts) == 3
     assert len(stub.prompt_log) == 6
 
@@ -255,7 +255,7 @@ async def test_score_gate_aevaluate() -> None:
         rubric="Rate overall quality 1-5",
         min_score=1,
         max_score=5,
-        threshold=4.0,
+        pass_threshold=4.0,
         backend=backend,
     )
     verdict = await gate.aevaluate("Good artifact")
@@ -288,7 +288,7 @@ def test_score_gate_symmetric_debiasing_and_temperature() -> None:
         rubric="Code quality score",
         min_score=1,
         max_score=5,
-        threshold=4.5,
+        pass_threshold=4.5,
         backend=backend,
         symmetric_debiasing=True,
         logit_temperature=1.0,
@@ -308,7 +308,7 @@ def test_score_gate_symmetric_debiasing_and_temperature() -> None:
         rubric="Code quality score",
         min_score=1,
         max_score=5,
-        threshold=4.5,
+        pass_threshold=4.5,
         backend=backend_cold,
         symmetric_debiasing=True,
         logit_temperature=0.2,
@@ -342,7 +342,7 @@ async def test_score_gate_symmetric_debiasing_async() -> None:
         rubric="Code quality score",
         min_score=1,
         max_score=5,
-        threshold=4.5,
+        pass_threshold=4.5,
         backend=backend,
         symmetric_debiasing=True,
         logit_temperature=1.0,
@@ -382,7 +382,7 @@ async def test_deepeval_system_one_multi_question_batching() -> None:
     model = LogitGateSystemOneModel(
         model_name="test-model",
         backend=backend,
-        symmetric=True,
+        symmetric_debiasing=True,
     )
     questions = {
         "q1": NoulQuestion(instructions="Rubric 1: Safe code."),
@@ -509,3 +509,76 @@ def test_logit_gate_abstains_when_target_tokens_unobserved_or_max_bias_exceeded(
     assert v_guarded.passed is False
     assert "positional_bias_exceeded" in v_guarded.traces[0].metadata.get("abstained_reason", "")
 
+
+
+@pytest.mark.asyncio
+async def test_choice_gate_pass_choices_validation_and_verdict() -> None:
+    """Verifies ChoiceGate(pass_choices=...) validation, PASSED/FAILED routing, and abstention precedence."""
+    from logitgate.exceptions import ConfigurationError
+
+    opts = {"A": "Approve", "B": "Reject", "C": "Escalate"}
+    for bad in ("A", [], [""], ["Z"], [123]):
+        with pytest.raises(ConfigurationError):
+            ChoiceGate(question="Route?", options=opts, pass_choices=bad, backend=StubBackend())  # type: ignore[arg-type]
+
+    # Confident selection of B (not in pass_choices=["A"]) -> FAILED
+    fwd_b = [{"token": "A", "logprob": -3.0}, {"token": "B", "logprob": -0.05}, {"token": "C", "logprob": -3.0}]
+    rev_b = [{"token": "A", "logprob": -3.0}, {"token": "B", "logprob": -3.0}, {"token": "C", "logprob": -0.05}]
+    gate_fail = ChoiceGate(
+        question="Route?",
+        options=opts,
+        pass_choices=["a"],  # case-insensitive canonicalization -> ("A",)
+        backend=StubBackend(forward_top_logprobs=fwd_b, reverse_top_logprobs=rev_b),
+    )
+    assert gate_fail.pass_choices == ("A",)
+    assert gate_fail.replay_config()["pass_choices"] == ["A"]
+    v_sync = gate_fail.evaluate("cand")
+    v_async = await gate_fail.aevaluate("cand")
+    for v in (v_sync, v_async):
+        assert v.choice == "B"
+        assert v.status == DecisionStatus.FAILED
+        assert v.passed is False
+
+    # Confident selection of B when pass_choices=["A", "B"] -> PASSED
+    gate_pass = ChoiceGate(
+        question="Route?",
+        options=opts,
+        pass_choices=["A", "B"],
+        backend=StubBackend(forward_top_logprobs=fwd_b, reverse_top_logprobs=rev_b),
+    )
+    v_pass = gate_pass.evaluate("cand")
+    assert v_pass.choice == "B"
+    assert v_pass.status == DecisionStatus.PASSED
+    assert v_pass.passed is True
+
+    # Abstention (min_confidence) takes precedence over pass_choices
+    fwd_tie = [{"token": "A", "logprob": -1.0}, {"token": "B", "logprob": -0.9}, {"token": "C", "logprob": -1.1}]
+    gate_abst = ChoiceGate(
+        question="Route?",
+        options=opts,
+        pass_choices=["A"],
+        min_confidence=0.80,
+        symmetric_debiasing=False,
+        backend=StubBackend(forward_top_logprobs=fwd_tie),
+    )
+    v_abst = gate_abst.evaluate("cand")
+    assert v_abst.status == DecisionStatus.AMBIGUOUS
+    assert v_abst.passed is False
+
+
+def test_adaptive_decision_state_dataclass_and_logit_gate_batch() -> None:
+    """Verifies AdaptiveDecisionState frozen dataclass and BaseGate-compliant LogitGate.evaluate_batch."""
+    from logitgate.calibration.adaptive import AdaptiveConformalController, AdaptiveDecisionState
+
+    aci = AdaptiveConformalController(pass_threshold=0.85, fail_threshold=0.20)
+    state = aci.current_decision_state()
+    assert isinstance(state, AdaptiveDecisionState)
+    assert state.theta == 0.0
+    assert state.pass_threshold == 0.85
+    assert state.fail_threshold == 0.20
+    assert state.force_ambiguous is False
+
+    gate = LogitGate(rubric="Is it valid?", backend=StubBackend(default_prob=0.92), adaptive_controller=aci)
+    verdicts = gate.evaluate_batch(["cand1", "cand2"])
+    assert len(verdicts) == 2
+    assert all(v.passed for v in verdicts)
