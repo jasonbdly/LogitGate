@@ -3,28 +3,46 @@ stages:
   - lint
   - release
 
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web"
+
 variables:
   GITHUB_REPO: "jasonbdly/LogitGate"
+  UV_CACHE_DIR: "$CI_PROJECT_DIR/.cache/uv"
+  UV_SYSTEM_PYTHON: "1"
 
 default:
-  image: python:3.11-slim
-  before_script:
-    - python -V
-    - python -m pip install --upgrade pip
+  interruptible: true
+
+.uv_cache:
+  cache:
+    key:
+      prefix: "uv-$CI_JOB_IMAGE"
+      files:
+        - pyproject.toml
+    paths:
+      - .cache/uv
 
 .github_commit_status:
-  image: alpine:3.20
-  before_script:
-    - apk add --no-cache github-cli
+  image: curlimages/curl:8.11.1
   allow_failure: true
   script:
     - |
+      PAYLOAD=$(printf '{"state":"%s","target_url":"%s","description":"%s","context":"gitlab-ci"}' \
+        "$GH_STATUS_STATE" "$CI_PIPELINE_URL" "$GH_STATUS_DESC")
       for i in 1 2 3 4 5; do
-        gh api "repos/$GITHUB_REPO/statuses/$CI_COMMIT_SHA" \
-          -f state="$GH_STATUS_STATE" \
-          -f target_url="$CI_PIPELINE_URL" \
-          -f description="$GH_STATUS_DESC" \
-          -f context="gitlab-ci" && break
+        curl -fsSL -X POST \
+          -H "Authorization: Bearer $GITHUB_TOKEN" \
+          -H "Accept: application/vnd.github+json" \
+          -H "X-GitHub-Api-Version: 2022-11-28" \
+          -d "$PAYLOAD" \
+          "https://api.github.com/repos/$GITHUB_REPO/statuses/$CI_COMMIT_SHA" >/dev/null && break
         sleep $((i * 3))
       done
 
@@ -57,35 +75,98 @@ github_status_failure:
     - if: $GITHUB_TOKEN
       when: on_failure
 
-pytest:
+# Fast single-container gate for regular branch pushes and MRs (~80% less compute than 4-way matrix)
+test_and_lint:
+  extends: .uv_cache
+  stage: test
+  image: ghcr.io/astral-sh/uv:python3.11-bookworm-slim
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - src/**/*
+        - tests/**/*
+        - pyproject.toml
+        - .gitlab-ci.yml
+  script:
+    - python -V
+    - uv pip install -e ".[test]" ruff mypy
+    - ruff check src/logitgate tests
+    - mypy src/logitgate tests
+    - pytest tests -q
+
+# Ultra-fast verification for doc-only commits (skips full suite when no code/tests changed)
+docs_check:
+  extends: .uv_cache
+  stage: test
+  image: ghcr.io/astral-sh/uv:python3.11-bookworm-slim
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - src/**/*
+        - tests/**/*
+        - pyproject.toml
+        - .gitlab-ci.yml
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - README.md
+        - CHANGELOG.md
+        - docs/**/*
+        - scripts/generate_visuals.py
+  script:
+    - python -V
+    - uv pip install -e ".[test]"
+    - pytest tests/test_v0160_docs_and_visuals.py -q
+
+# Full 4-version Python compatibility matrix runs on release tags and manual web pipelines
+pytest_matrix:
+  extends: .uv_cache
   stage: test
   parallel:
     matrix:
-      - PYTHON_VERSION: ["3.10-slim", "3.11-slim", "3.12-slim", "3.13-slim"]
-  image: python:$PYTHON_VERSION
+      - PYTHON_VERSION: ["3.10", "3.11", "3.12", "3.13"]
+  image: ghcr.io/astral-sh/uv:python${PYTHON_VERSION}-bookworm-slim
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+    - if: $CI_PIPELINE_SOURCE == "web"
   script:
-    - pip install -e ".[test]"
-    - pytest tests -v
+    - python -V
+    - uv pip install -e ".[test]"
+    - pytest tests -q
 
 lint:
+  extends: .uv_cache
   stage: lint
-  image: python:3.11-slim
+  image: ghcr.io/astral-sh/uv:python3.11-bookworm-slim
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+    - if: $CI_PIPELINE_SOURCE == "web"
   script:
-    - pip install -e ".[test]"
-    - pip install ruff mypy
+    - python -V
+    - uv pip install -e ".[test]" ruff mypy
     - ruff check src/logitgate tests
     - mypy src/logitgate tests
 
 release:
+  extends: .uv_cache
   stage: release
-  image: python:3.11-slim
+  image: ghcr.io/astral-sh/uv:python3.11-bookworm-slim
+  interruptible: false
   rules:
     - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
   id_tokens:
     PYPI_ID_TOKEN:
       aud: pypi
   script:
-    - pip install build twine
+    - uv pip install build twine
     - python -m build
     - twine check dist/*
     - twine upload --skip-existing dist/*
@@ -113,7 +194,7 @@ release:
 gitlab_release:
   stage: release
   image: registry.gitlab.com/gitlab-org/cli:latest
-  before_script: []
+  interruptible: false
   needs:
     - job: release
       artifacts: true
@@ -131,6 +212,7 @@ gitlab_release:
 github_release:
   stage: release
   image: alpine:3.20
+  interruptible: false
   before_script:
     - apk add --no-cache github-cli
   needs:
@@ -153,8 +235,10 @@ github_release:
       done
 
 pypi_readme_sync:
+  extends: .uv_cache
   stage: release
-  image: python:3.11-slim
+  image: ghcr.io/astral-sh/uv:python3.11-bookworm-slim
+  interruptible: false
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_MESSAGE !~ /^(feat|chore)\(release\):/
       changes:
@@ -163,7 +247,7 @@ pypi_readme_sync:
     PYPI_ID_TOKEN:
       aud: pypi
   script:
-    - pip install build twine
+    - uv pip install build twine
     - |
       python - <<'EOF'
       import json
@@ -237,9 +321,7 @@ github_backfill:
   allow_failure: true
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $GITHUB_TOKEN
-      changes:
-        - .gitlab-ci.yml
-      when: on_success
+      when: manual
   script:
     - |
       python3 - <<'EOF'
