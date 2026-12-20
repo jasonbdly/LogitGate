@@ -53,7 +53,9 @@ github_status_pending:
     GH_STATUS_STATE: "pending"
     GH_STATUS_DESC: "GitLab CI pipeline #$CI_PIPELINE_ID running"
   rules:
-    - if: $GITHUB_TOKEN
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - if: ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/) && $GITHUB_TOKEN
 
 github_status_success:
   extends: .github_commit_status
@@ -62,7 +64,9 @@ github_status_success:
     GH_STATUS_STATE: "success"
     GH_STATUS_DESC: "GitLab CI pipeline #$CI_PIPELINE_ID passed"
   rules:
-    - if: $GITHUB_TOKEN
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - if: ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/) && $GITHUB_TOKEN
       when: on_success
 
 github_status_failure:
@@ -72,7 +76,9 @@ github_status_failure:
     GH_STATUS_STATE: "failure"
     GH_STATUS_DESC: "GitLab CI pipeline #$CI_PIPELINE_ID failed"
   rules:
-    - if: $GITHUB_TOKEN
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - if: ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/) && $GITHUB_TOKEN
       when: on_failure
 
 # Fast single-container gate for regular branch pushes and MRs (~80% less compute than 4-way matrix)
