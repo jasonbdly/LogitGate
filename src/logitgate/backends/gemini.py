@@ -29,6 +29,16 @@ class GeminiBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
 
     Supports first-token logprob extraction (responseLogprobs) and generative
     critiques with Gemini 2.5 thinking-budget control and reasoning suppression.
+
+    Note: generative ``generate()`` / ``agenerate()`` for this backend remain
+    intentionally greedy (``temperature=0.0``) and do not accept the configurable
+    ``generation_temperature`` / ``generation_top_p`` / ``generation_presence_penalty``
+    constructor params that ``OpenAICompatBackend`` supports. The deliberate gap keeps
+    each backend's public contract self-contained. For configurable sampling, pass a
+    per-call ``generationConfig=`` / ``generation_config=`` dict (e.g.
+    ``generationConfig={"temperature": 0.6, "topP": 0.95}``) — flat per-call kwargs such
+    as ``temperature=0.6`` land at the payload top level and are not honored by the
+    Gemini API (it expects sampling controls under ``generationConfig``).
     """
 
     supports_logprobs: bool = True

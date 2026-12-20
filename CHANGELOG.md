@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Configurable generative sampling params on `OpenAICompatBackend`:** `generation_temperature` (`[0.0, 2.0]`), `generation_top_p` (`(0.0, 1.0]`), and `generation_presence_penalty` (`[-2.0, 2.0]`) are accepted at construction time and applied in both sync and async `generate()` / `agenerate()` before per-call kwargs are merged (per-call overrides still win and `EXCLUDED_INTERNAL_KWARGS` filtering is unchanged). Invalid values raise `ConfigurationError`. Sampling params are serialized into `backend_spec()` / fingerprints / snapshots and reconstructed on replay.
+
+### Fixed
+- **Per-call sampling-kwarg hardening on `OpenAICompatBackend`:** per-call `generation_temperature` / `generation_top_p` / `generation_presence_penalty` are now rejected with `ConfigurationError` instead of being forwarded as bogus wire fields; explicit per-call `None` sampling values are dropped so they can never override configured defaults with JSON nulls; first-token logprob probe payloads now drop per-call sampling knobs (`temperature` / `top_p` / `presence_penalty` / `generation_*`) so probes stay deterministic regardless of untrusted per-call kwargs.
+
 ## [0.17.0] - 2026-12-19
 
 ### Breaking Changes & Migration Guide

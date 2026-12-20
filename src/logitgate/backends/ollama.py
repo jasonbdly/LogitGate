@@ -21,6 +21,19 @@ class OllamaBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
     """
     Ollama backend supporting first-token logprob extraction with reasoning suppression
     (think: False), persistent connection pooling, and generative diagnostic critiques.
+
+    Note: generative ``generate()`` / ``agenerate()`` for this backend remain
+    intentionally greedy (``temperature=0.0``) and do not accept the configurable
+    ``generation_temperature`` / ``generation_top_p`` / ``generation_presence_penalty``
+    constructor params that ``OpenAICompatBackend`` supports. The deliberate gap keeps
+    each backend's public contract self-contained. For configurable sampling:
+    pass the Ollama-native ``options=`` dict (constructor-level ``options=`` or a
+    per-call ``options={...}`` kwarg, e.g. ``{"temperature": 0.6, "top_p": 0.95}``) so
+    values land in the ``options`` object Ollama expects — per-call flat sampling
+    kwargs like ``temperature=0.6`` would be forwarded as unknown top-level payload
+    fields and silently ignored. (On OpenAI-compatible servers, use
+    ``OpenAICompatBackend`` with ``generation_temperature=`` / ``generation_top_p=`` /
+    ``generation_presence_penalty=``.)
     """
 
     service_name = "Ollama"

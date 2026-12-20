@@ -42,6 +42,16 @@ class LlamaCppBackend(_HTTPClientMixin, LogitBackend, GenerativeBackend):
     Backend for llama.cpp supporting:
       Mode A: In-process llama_cpp.Llama instance (via create_chat_completion)
       Mode B: llama-server HTTP endpoint (/v1/chat/completions with /completion fallback)
+
+    Note: generative ``generate()`` / ``agenerate()`` for this backend remain
+    intentionally greedy (``temperature=0.0``) and do not accept the configurable
+    ``generation_temperature`` / ``generation_top_p`` / ``generation_presence_penalty``
+    constructor params that ``OpenAICompatBackend`` supports. The deliberate gap keeps
+    each backend's public contract self-contained. Per-call sampling kwargs such as
+    ``temperature=0.6`` are forwarded unvalidated to the /v1/chat/completions endpoint
+    (or to the in-process ``create_chat_completion`` call): they are not bounds-checked
+    here and invalid values will be rejected by the server. For validated, constructor-level
+    sampling defaults, use ``OpenAICompatBackend``.
     """
 
     service_name = "llama.cpp server"

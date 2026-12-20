@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import Any, TypeVar, cast
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlparse
 
 import httpx
 from typing_extensions import Self
@@ -886,6 +886,18 @@ def _resolve_openai_compat_spec(
     from logitgate.backends.openai_compat import OpenAICompatBackend
 
     parsed = urlparse(spec)
+    for key, value in parse_qsl(parsed.query):
+        if key in (
+            "generation_temperature",
+            "generation_top_p",
+            "generation_presence_penalty",
+        ) and key not in kwargs:
+            try:
+                kwargs[key] = float(value)
+            except ValueError as exc:
+                raise ConfigurationError(
+                    f"Invalid {key}={value!r} in backend spec {spec!r}: must be a finite float"
+                ) from exc
     is_openai = spec.startswith("openai://")
     scheme = "https" if is_openai else "http"
     netloc = parsed.netloc
